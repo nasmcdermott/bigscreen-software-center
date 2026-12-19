@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "https://specifications.freedesktop.org/PolicyKit/1.0/policyconfig.dtd">
+
+<policyconfig>
+  <!--
+      Polkit action for the Software Center's scoped privileged helper
+      (/usr/libexec/softwarecenter-priv). That helper only flips the
+      enabled flag of one rpm repository or one system Flatpak remote —
+      it can never install, remove, update or refresh anything.
+
+      auth_admin_keep: the user authenticates once; polkit keeps the
+      authorization for a short window (approximately 5 minutes) during
+      which further helper invocations do not prompt. The password prompt
+      applies to active local sessions; remote/ssh contexts always prompt.
+  -->
+  <action id="org.kde.bigscreen.softwarecenter.privileged">
+    <description>Modify software source availability</description>
+    <description xml:lang="de">Softwarequellen aktivieren oder deaktivieren</description>
+    <message>Authentication is required to enable or disable a software source</message>
+    <message xml:lang="de">Authentifizierung ist erforderlich, um eine Softwarequelle zu aktivieren oder zu deaktivieren</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate name="org.freedesktop.policykit.exec.path">/usr/libexec/softwarecenter-priv</annotate>
+    <annotate name="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

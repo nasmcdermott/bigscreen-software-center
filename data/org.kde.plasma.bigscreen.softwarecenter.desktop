@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Software Center
+GenericName=Application Store
+Comment=Discover, install and update applications on Plasma Bigscreen
+Exec=softwarecenter
+Icon=preferences-desktop-default-applications
+Categories=System;
+Keywords=software;store;install;update;apps;
+# Bigscreen launcher conventions: application is launched inside the
+# bigscreen session; controller/remote navigation is built in.
+X-Plasma-MinimalVersion=6.8

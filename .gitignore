@@ -1,0 +1,9 @@
+# build directory
+build/
+
+# ctest output
+Testing/
+
+# tool scratch output
+sctake-screenshot/
+*.log
