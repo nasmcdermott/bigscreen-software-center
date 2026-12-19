@@ -22,6 +22,7 @@
 #include <QSignalSpy>
 
 #include "catalog/assembler.h"
+#include "catalog/packagekitreader.h"
 #include "catalogmodel.h"
 #include "catalog/catalogstore.h"
 #include "catalog/rpmmcachereader.h"
@@ -103,6 +104,7 @@ private Q_SLOTS:
     void installedNewerThanCandidatesNoUpdate();
     void olderDistroReleaseCandidateNotAnUpdate();
     void partialRpmMdCacheTolerated();
+    void packageKitCandidatesAreAnchoredAndKeepOpaqueData();
     void contradictoryMetadataResolvesCanonically();
     void assemblerFailureKeepsLastGoodAndRecovers();
     void firstEverFailureLeavesStoreEmpty();
@@ -219,6 +221,80 @@ void EdgeCasesTest::partialRpmMdCacheTolerated()
     QCOMPARE(out.first().name, QStringLiteral("cachedapp"));
     QCOMPARE(out.first().repo, QStringLiteral("cached-repo"));
     QVERIFY2(error.isEmpty(), qPrintable(error)); // partial cache is not an error
+}
+
+void EdgeCasesTest::packageKitCandidatesAreAnchoredAndKeepOpaqueData()
+{
+    AppIdentity covered;
+    covered.id = QStringLiteral("org.example.covered.desktop");
+    covered.name = QStringLiteral("Covered app");
+    covered.appstreamCovered = true;
+    covered.availablePkgNames = {QStringLiteral("covered-pkg")};
+
+    AppIdentity installed;
+    installed.id = QStringLiteral("pkg:installed-pkg");
+    installed.name = QStringLiteral("installed-pkg");
+    Artifact installedArtifact;
+    installedArtifact.kind = ArtifactKind::PackageKit;
+    installedArtifact.pkgName = QStringLiteral("installed-pkg");
+    installedArtifact.arch = QStringLiteral("x86_64");
+    installedArtifact.id = QStringLiteral("package:installed-pkg:x86_64");
+    installed.artifacts.append(installedArtifact);
+
+    QVector<AppIdentity> identities{covered, installed};
+    QVector<InstalledPackage> candidates;
+    for (const QString &id : {
+             QStringLiteral("covered-pkg;2.0;x86_64;opaque-repo-token"),
+             QStringLiteral("covered-pkg;1.9;x86_64;older-token"),
+             QStringLiteral("covered-pkg;3.0;aarch64;other-arch-token"),
+             QStringLiteral("installed-pkg;4.0;x86_64;installed-candidate-token"),
+             QStringLiteral("installed-pkg;5.0;aarch64;wrong-arch-token"),
+             QStringLiteral("unclaimed-pkg;9.0;x86_64;unclaimed-token")}) {
+        InstalledPackage package;
+        QVERIFY(PackageKitReader::parsePackageId(id, &package));
+        candidates.append(package);
+    }
+
+    mergePackageKitCandidates(identities, candidates);
+
+    QCOMPARE(identities.size(), 2); // candidate data never creates listings
+    QCOMPARE(identities.first().id, QStringLiteral("org.example.covered.desktop"));
+    QCOMPARE(identities.first().artifacts.size(), 2); // two arches from AppStream claim
+    const Artifact *coveredX86 = nullptr;
+    const Artifact *coveredArm = nullptr;
+    for (const Artifact &artifact : identities.first().artifacts) {
+        if (artifact.arch == QLatin1String("x86_64"))
+            coveredX86 = &artifact;
+        else if (artifact.arch == QLatin1String("aarch64"))
+            coveredArm = &artifact;
+        QVERIFY(artifact.repoId.isEmpty()); // opaque packageData is not provenance
+        QVERIFY(artifact.id.startsWith(QStringLiteral("package:covered-pkg:")));
+    }
+    QVERIFY(coveredX86);
+    QVERIFY(coveredArm);
+    QCOMPARE(coveredX86->id, QStringLiteral("package:covered-pkg:x86_64"));
+    QCOMPARE(coveredX86->versions.size(), 2);
+    bool foundOpaqueData = false;
+    for (const Version &version : coveredX86->versions) {
+        QCOMPARE(version.sourceId, QString());
+        if (version.version == QLatin1String("2.0"))
+            foundOpaqueData = version.packageData == QLatin1String("opaque-repo-token");
+    }
+    QVERIFY(foundOpaqueData);
+    ArtifactsSubModel artifactModel;
+    artifactModel.reset({*coveredX86}, {});
+    const QVariantMap actionFields = artifactModel.artifactAt(0);
+    QCOMPARE(actionFields.value(QStringLiteral("packageData")).toString(),
+             QStringLiteral("opaque-repo-token"));
+    QCOMPARE(actionFields.value(QStringLiteral("sourceOrigin")).toString(), QString());
+    QCOMPARE(coveredArm->versions.size(), 1);
+    QCOMPARE(coveredArm->versions.first().packageData, QStringLiteral("other-arch-token"));
+
+    QCOMPARE(identities.last().artifacts.size(), 1);
+    QCOMPARE(identities.last().artifacts.first().versions.size(), 1);
+    QCOMPARE(identities.last().artifacts.first().versions.first().version, QStringLiteral("4.0"));
+    QCOMPARE(identities.last().artifacts.first().versions.first().packageData,
+             QStringLiteral("installed-candidate-token"));
 }
 
 // §7 row 4 — contradictory metadata resolves deterministically (D1 rule:

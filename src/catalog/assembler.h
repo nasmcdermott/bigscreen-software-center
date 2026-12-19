@@ -6,6 +6,7 @@
 #pragma once
 
 #include "catalogstore.h"
+#include "packagekitreader.h"
 
 #include <QElapsedTimer>
 #include <QFutureWatcher>
@@ -14,6 +15,11 @@
 
 namespace Catalog
 {
+
+// Available PackageKit IDs enrich installed artifacts or AppStream-claimed
+// package names only; they never create catalog identities.
+void mergePackageKitCandidates(QVector<AppIdentity> &identities,
+                              const QVector<InstalledPackage> &candidates);
 
 /*
     CatalogAssembler (M1 plan §4.4) — builds the real catalog and applies it
@@ -60,11 +66,18 @@ Q_SIGNALS:
     void runningChanged();
 
 private:
-    static Result buildCatalog();
+    static Result buildCatalog(const QVector<InstalledPackage> &installedPackages,
+                               const QVector<InstalledPackage> &availablePackages,
+                               const QString &candidateError);
+    void onPackagesReady(bool ok, const QVector<InstalledPackage> &installedPackages,
+                         const QVector<InstalledPackage> &availablePackages,
+                         const QString &candidateError);
     void onBuildFinished();
+    void finishBuild(const Result &result);
 
     CatalogStore *m_store = nullptr;
     QFutureWatcher<Result> m_watcher;
+    PackageKitReader m_packageReader;
     QElapsedTimer m_buildClock; // plan §6: per-build timing
     std::function<Result()> m_buildFn; // test seam; empty = real pipeline
     bool m_running = false;

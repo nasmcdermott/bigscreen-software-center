@@ -76,7 +76,7 @@ struct ResolverStats {
 };
 
 QVector<AppIdentity> resolveCatalog(const ResolverIndex &index,
-                                    const QVector<InstalledPackage> &installedRpm,
+                                    const QVector<InstalledPackage> &installedPackages,
                                     const QVector<InstalledFlatpakRef> &installedFlatpak,
                                     ResolverStats *stats = nullptr);
 

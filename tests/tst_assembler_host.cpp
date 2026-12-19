@@ -3,7 +3,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 
     HOST INTEGRATION TEST (ctest label `host`) — the assembler against the
-    real AppStream pool, real rpmdb and real Flatpak installations.
+    real AppStream pool, PackageKit package state and Flatpak installations.
 
     Not part of the gating unit suite. Network-free behavior of the pool
     load is verified separately with strace during task acceptance.
@@ -14,6 +14,7 @@
 #include "catalog/assembler.h"
 #include "catalog/catalogstore.h"
 #include "catalog/packagereader.h"
+#include "catalog/packagekitreader.h"
 
 #include <QSignalSpy>
 #include <QSet>
@@ -25,10 +26,21 @@ class AssemblerHostTest : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void initTestCase();
     void assemblerProducesRealCatalog();
     void coalescesConcurrentRequests();
     void rebuildWithSameDataIsNoOp();
 };
+
+void AssemblerHostTest::initTestCase()
+{
+    PackageKitReader reader;
+    QSignalSpy ready(&reader, &PackageKitReader::packagesReady);
+    reader.readPackages();
+    QTRY_VERIFY_WITH_TIMEOUT(!ready.isEmpty(), 120000);
+    if (!ready.first().at(0).toBool())
+        QSKIP(qPrintable(ready.first().at(3).toString()));
+}
 
 void AssemblerHostTest::assemblerProducesRealCatalog()
 {
@@ -37,7 +49,7 @@ void AssemblerHostTest::assemblerProducesRealCatalog()
 
     QSignalSpy finishedSpy(&assembler, &CatalogAssembler::finished);
     assembler.assemble();
-    finishedSpy.wait(120000); // first pool load can be slow (cache building)
+    QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.size() >= 1, 120000); // first pool load can be slow (cache building)
 
     QCOMPARE(finishedSpy.size(), 1);
     const auto args = finishedSpy.first();
@@ -57,20 +69,26 @@ void AssemblerHostTest::assemblerProducesRealCatalog()
     }
 
     // known-application resolution (plan task 4): firefox is installed
-    // (rpm firefox-162.x on this host) and covered by appstream metadata
+    // and covered by appstream metadata
     // (component id has no .desktop suffix — accept either spelling or the
     // weak fallback)
     QVERIFY(store.contains(QStringLiteral("org.mozilla.firefox"))
             || store.contains(QStringLiteral("org.mozilla.firefox.desktop"))
             || store.contains(QStringLiteral("pkg:firefox")));
 
-    // dynamic membership: every installed flatpak app ref surfaces as SOME
-    // identity (strong component id or weak flatpak: fallback), and weak
-    // identities include known installed packages
-    QVector<InstalledPackage> rpm;
+    // Installed native packages surface in catalog identities, and every
+    // installed Flatpak app ref surfaces as SOME identity (strong component
+    // id or weak flatpak: fallback).
     QString error;
-    QVERIFY(rpmInstalledPackages(&rpm, &error));
     QVERIFY(store.contains(QStringLiteral("pkg:glibc")));
+    int installedNativeArtifacts = 0;
+    for (const AppIdentity &ai : identities) {
+        for (const Installation &installation : ai.installations) {
+            if (installation.kind == ArtifactKind::PackageKit)
+                ++installedNativeArtifacts;
+        }
+    }
+    QVERIFY(installedNativeArtifacts > 0);
     bool someStrong = false, someWeak = false;
     for (const AppIdentity &ai : identities) {
         if (ai.quality == IdentityQuality::Strong && ai.appstreamCovered)
@@ -105,9 +123,8 @@ void AssemblerHostTest::coalescesConcurrentRequests()
     assembler.assemble(); // during the running build → dirty flag
     assembler.assemble(); // still the same build → coalesced, not queued
 
-    finishedSpy.wait(120000);  // build 1
-    QCOMPARE(finishedSpy.size(), 1);
-    finishedSpy.wait(120000);  // coalesced follow-up build
+    QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.size() >= 1, 120000); // build 1
+    QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.size() >= 2, 120000); // coalesced follow-up build
     QCOMPARE(finishedSpy.size(), 2); // exactly one follow-up, not three
 
     for (int i = 0; i < finishedSpy.size(); ++i)
@@ -125,7 +142,7 @@ void AssemblerHostTest::rebuildWithSameDataIsNoOp()
 
     QSignalSpy finishedSpy(&assembler, &CatalogAssembler::finished);
     assembler.assemble();
-    QVERIFY(finishedSpy.wait(120000));
+    QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.size() >= 1, 120000);
     QVERIFY(finishedSpy.first().at(0).toBool());
 
     QSignalSpy added(&store, &CatalogStore::identityAdded);
@@ -135,7 +152,7 @@ void AssemblerHostTest::rebuildWithSameDataIsNoOp()
     QSignalSpy installations(&store, &CatalogStore::identityInstallationsChanged);
 
     assembler.assemble();
-    QVERIFY(finishedSpy.wait(120000));
+    QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.size() >= 2, 120000);
     QCOMPARE(finishedSpy.size(), 2);
 
     QCOMPARE(added.size(), 0);

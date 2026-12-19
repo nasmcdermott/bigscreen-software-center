@@ -29,32 +29,35 @@
 namespace Catalog
 {
 
-enum class ArtifactKind { Rpm, Flatpak };
+enum class ArtifactKind { PackageKit, Rpm = PackageKit, Flatpak }; // Rpm alias retained for legacy fixtures.
 enum class Scope { System, User };
 enum class IdentityQuality { Strong, Weak, Ambiguous };
 enum class UpdateKind { None, Stable, Security, Bugfix };
 
 struct Version {
     QString version;
-    QString sourceId; // repo/remote providing this candidate
+    QString sourceId; // repo/remote providing this candidate; empty when PackageKit omits it
+    QString packageData; // opaque PackageKit package-ID data; never a source identifier
     UpdateKind updateKind = UpdateKind::None;
 
     bool operator==(const Version &o) const
     {
-        return version == o.version && sourceId == o.sourceId && updateKind == o.updateKind;
+        return version == o.version && sourceId == o.sourceId
+            && packageData == o.packageData && updateKind == o.updateKind;
     }
     bool operator!=(const Version &o) const { return !(*this == o); }
 };
 
 struct Artifact {
-    QString id; // canonical: "rpm:<pkgName>:<arch>:<repoId>" |
+    QString id; // canonical: "package:<pkgName>:<arch>" |
                 //           "flatpak:<remote>:<ref>"
-    ArtifactKind kind = ArtifactKind::Rpm;
-    // RPM fields
+    ArtifactKind kind = ArtifactKind::PackageKit;
+    // PackageKit native-package fields. The artifact key is stable across
+    // installed/available state and repository changes.
     QString pkgName;
     QString arch;
-    QString repoId; // repository providing the candidate
-    // Flatpak fields (typed separately — RPM repo suites are NOT branches)
+    QString repoId; // source/repository associated with this artifact
+    // Flatpak fields are typed separately: a remote is not a package source suite.
     QString ref;    // full FlatpakRefText: app/a.b.C/x/y
     QString branch; // Flatpak branch (stable, beta, ...)
     QString remote; // Flatpak remote id
@@ -72,7 +75,7 @@ struct Artifact {
 };
 
 struct Installation {
-    ArtifactKind kind = ArtifactKind::Rpm;
+    ArtifactKind kind = ArtifactKind::PackageKit;
     QString artifactKey; // matches Artifact::id
     Scope scope = Scope::System;
     QString installedVersion;

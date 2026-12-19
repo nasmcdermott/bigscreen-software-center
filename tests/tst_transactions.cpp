@@ -11,6 +11,7 @@
 
 #include "transactions/pkclient.h"
 #include "transactions/transactionstore.h"
+#include "catalog/packagekitreader.h"
 
 using namespace PackageKit;
 
@@ -50,6 +51,7 @@ private Q_SLOTS:
     void errorSurface();
     void needsRebootForwarding();
     void rpmNameParsing();
+    void packageKitIdParsing();
     void selectionDefaultsAndToggle();
     void packageOperationsDispatchExactIds();
     void removeResolvesCanonicalIdsAndCompletes();
@@ -124,6 +126,29 @@ void TransactionStoreTest::needsRebootForwarding()
     Q_EMIT client.needsRebootChanged(true);
     QCOMPARE(spy.count(), 1);
     QCOMPARE(spy.first().first().toBool(), true);
+}
+
+void TransactionStoreTest::packageKitIdParsing()
+{
+    Catalog::InstalledPackage package;
+    QVERIFY(Catalog::PackageKitReader::parsePackageId(
+        QStringLiteral("kernel;6.19.8;x86_64;installed:updates"), &package));
+    QCOMPARE(package.name, QStringLiteral("kernel"));
+    QCOMPARE(package.version, QStringLiteral("6.19.8"));
+    QCOMPARE(package.arch, QStringLiteral("x86_64"));
+    QCOMPARE(package.packageData, QStringLiteral("installed:updates"));
+    QCOMPARE(package.packageId,
+             QStringLiteral("kernel;6.19.8;x86_64;installed:updates"));
+
+    QVERIFY(Catalog::PackageKitReader::parsePackageId(
+        QStringLiteral("pkg;;noarch;"), &package));
+    QCOMPARE(package.version, QString());
+    QCOMPARE(package.packageData, QString());
+
+    QVERIFY(!Catalog::PackageKitReader::parsePackageId(QStringLiteral(";1;x86_64;repo"), &package));
+    QVERIFY(!Catalog::PackageKitReader::parsePackageId(QStringLiteral("pkg;1;x86_64"), &package));
+    QVERIFY(!Catalog::PackageKitReader::parsePackageId(QStringLiteral("pkg;1;x86_64;repo;extra"), &package));
+    QVERIFY(!Catalog::PackageKitReader::parsePackageId(QStringLiteral("pkg;1;x86_64;repo"), nullptr));
 }
 
 void TransactionStoreTest::rpmNameParsing()

@@ -114,9 +114,12 @@ QVariantMap ArtifactsSubModel::artifactAt(int row) const
     if (!checkIndex(idx, CheckIndexOption::IndexIsValid))
         return m;
     m.insert(QStringLiteral("artifactId"), data(idx, ArtifactIdRole));
-    m.insert(QStringLiteral("kindRpm"),
-             data(idx, KindRole).value<Catalog::ArtifactKind>() == Catalog::ArtifactKind::Rpm);
+    const bool packageKit = data(idx, KindRole).value<Catalog::ArtifactKind>()
+        == Catalog::ArtifactKind::PackageKit;
+    m.insert(QStringLiteral("kindPackageKit"), packageKit);
+    m.insert(QStringLiteral("kindRpm"), packageKit); // legacy fixture role alias.
     m.insert(QStringLiteral("sourceOrigin"), data(idx, SourceOriginRole));
+    m.insert(QStringLiteral("packageData"), data(idx, PackageDataRole));
     m.insert(QStringLiteral("installedVersion"), data(idx, InstalledVersionRole));
     m.insert(QStringLiteral("availableVersion"), data(idx, AvailableVersionRole));
     return m;
@@ -148,10 +151,26 @@ QVariant ArtifactsSubModel::data(const QModelIndex &index, int role) const
     // cache fossils carry older-release builds; string compare picked them
     // as the "available" target and the Updates page offered downgrades)
     QString available;
+    QString availableSource;
+    QString availablePackageData;
+    bool foundAvailableCandidate = false;
     Catalog::UpdateKind kind = Catalog::UpdateKind::None;
     for (const Catalog::Version &v : a.versions) {
-        if (available.isEmpty() || Catalog::compareVersions(v.version, available) > 0)
+        if (a.kind == Catalog::ArtifactKind::PackageKit
+            && v.sourceId == QLatin1String("appstream"))
+            continue; // release announcements are not actionable PackageKit IDs
+        const int candidateOrder = available.isEmpty()
+            ? 1 : Catalog::compareVersions(v.version, available);
+        if (candidateOrder > 0
+            || (candidateOrder == 0
+                && (v.sourceId < availableSource
+                    || (v.sourceId == availableSource
+                        && v.packageData < availablePackageData)))) {
             available = v.version;
+            availableSource = v.sourceId;
+            availablePackageData = v.packageData;
+            foundAvailableCandidate = true;
+        }
         if (!installed.isEmpty()
             && Catalog::compareVersions(v.version, installed) > 0
             && (kind == Catalog::UpdateKind::None
@@ -162,11 +181,16 @@ QVariant ArtifactsSubModel::data(const QModelIndex &index, int role) const
     switch (role) {
     case ArtifactIdRole: return a.id;
     case KindRole: return QVariant::fromValue(a.kind);
-    case KindLabelRole: return a.kind == Catalog::ArtifactKind::Rpm ? QStringLiteral("RPM")
-                                                                   : QStringLiteral("Flatpak");
-    case SourceIdRole: return a.kind == Catalog::ArtifactKind::Rpm ? a.repoId : a.remote;
+    case KindLabelRole: return a.kind == Catalog::ArtifactKind::PackageKit
+            ? QStringLiteral("System package") : QStringLiteral("Flatpak");
+    case SourceIdRole:
+        return a.kind == Catalog::ArtifactKind::PackageKit
+            ? (foundAvailableCandidate ? availableSource : a.repoId) : a.remote;
+    case PackageDataRole: return availablePackageData;
     case SourceOriginRole:
-        return originLabelForSourceId(a.kind == Catalog::ArtifactKind::Rpm ? a.repoId : a.remote);
+        return originLabelForSourceId(a.kind == Catalog::ArtifactKind::PackageKit
+                                          ? (foundAvailableCandidate ? availableSource : a.repoId)
+                                          : a.remote);
     case BranchRole: return a.branch;
     case InstalledVersionRole: return installed;
     case AvailableVersionRole: return available;
@@ -183,6 +207,7 @@ QHash<int, QByteArray> ArtifactsSubModel::roleNames() const
         {KindLabelRole, "kindLabel"},
         {SourceIdRole, "sourceId"},
         {SourceOriginRole, "sourceOrigin"},
+        {PackageDataRole, "packageData"},
         {BranchRole, "branch"},
         {InstalledVersionRole, "installedVersion"},
         {AvailableVersionRole, "availableVersion"},
@@ -216,8 +241,8 @@ QVariant InstallationsSubModel::data(const QModelIndex &index, int role) const
     const Catalog::Installation &inst = m_installations.at(index.row());
     switch (role) {
     case ArtifactKeyRole: return inst.artifactKey;
-    case KindLabelRole: return inst.kind == Catalog::ArtifactKind::Rpm ? QStringLiteral("RPM")
-                                                                       : QStringLiteral("Flatpak");
+    case KindLabelRole: return inst.kind == Catalog::ArtifactKind::PackageKit
+            ? QStringLiteral("System package") : QStringLiteral("Flatpak");
     case ScopeRole: return QVariant::fromValue(inst.scope);
     case ScopeLabelRole: return inst.scope == Catalog::Scope::System
             ? QStringLiteral("System")
@@ -409,8 +434,8 @@ int CatalogModel::rowForIdentityId(const QString &id) const
 
 QString CatalogModel::originLabelFor(const Catalog::Artifact &artifact) const
 {
-    return originLabelForSourceId(artifact.kind == Catalog::ArtifactKind::Rpm ? artifact.repoId
-                                                                              : artifact.remote);
+    return originLabelForSourceId(artifact.kind == Catalog::ArtifactKind::PackageKit
+                                      ? artifact.repoId : artifact.remote);
 }
 
 CatalogModel::Status CatalogModel::derivedStatus(const Catalog::AppIdentity &identity)
@@ -465,14 +490,16 @@ QString CatalogModel::canonicalSourceLabel(const Catalog::AppIdentity &identity)
     if (identity.artifacts.isEmpty())
         return {};
     QString first;
+    bool haveFirst = false;
     for (const Catalog::Artifact &a : identity.artifacts) {
-        const QString label = originLabelForSourceId(a.kind == Catalog::ArtifactKind::Rpm
-                                                         ? a.repoId
-                                                         : a.remote);
-        if (first.isEmpty())
+        const QString label = originLabelForSourceId(a.kind == Catalog::ArtifactKind::PackageKit
+                                                         ? a.repoId : a.remote);
+        if (!haveFirst) {
             first = label;
-        else if (label != first)
+            haveFirst = true;
+        } else if (label != first) {
             return QStringLiteral("Multiple sources");
+        }
     }
     return first;
 }
@@ -542,7 +569,7 @@ QVariant CatalogModel::data(const QModelIndex &index, int role) const
     case SourceIdRole:
         return ai->artifacts.isEmpty()
             ? QString()
-            : (ai->artifacts.first().kind == Catalog::ArtifactKind::Rpm
+            : (ai->artifacts.first().kind == Catalog::ArtifactKind::PackageKit
                    ? ai->artifacts.first().repoId
                    : ai->artifacts.first().remote);
     case SourceOriginRole:
@@ -755,11 +782,11 @@ void CatalogModel::loadFixtureCatalog(Catalog::CatalogStore *store)
     auto rpm = [&](const QString &pkg, const QString &arch, const QString &repo,
                    const QVector<Catalog::Version> &versions) {
         Catalog::Artifact a;
-        a.kind = Catalog::ArtifactKind::Rpm;
+        a.kind = Catalog::ArtifactKind::PackageKit;
         a.pkgName = pkg;
         a.arch = arch;
         a.repoId = repo;
-        a.id = QStringLiteral("rpm:%1:%2:%3").arg(pkg, arch, repo);
+        a.id = QStringLiteral("package:%1:%2").arg(pkg, arch);
         a.versions = versions;
         return a;
     };
@@ -801,7 +828,7 @@ void CatalogModel::loadFixtureCatalog(Catalog::CatalogStore *store)
                                         QStringLiteral("Firefox"),
                                         QStringLiteral("Fast, privacy-conscious web browser"),
                                         QStringLiteral("Network"));
-        const QString rpmId = QStringLiteral("rpm:firefox:x86_64:fedora");
+        const QString rpmId = QStringLiteral("package:firefox:x86_64");
         const QString fpId = QStringLiteral("flatpak:flathub:app/org.mozilla.firefox/x86_64/stable");
         ai.artifacts.append(rpm(QStringLiteral("firefox"), QStringLiteral("x86_64"),
                                 QStringLiteral("fedora"),
@@ -819,7 +846,7 @@ void CatalogModel::loadFixtureCatalog(Catalog::CatalogStore *store)
                                         QStringLiteral("LibreOffice"),
                                         QStringLiteral("Full-featured office suite"),
                                         QStringLiteral("Office"));
-        const QString rpmId = QStringLiteral("rpm:libreoffice-core:x86_64:fedora");
+        const QString rpmId = QStringLiteral("package:libreoffice-core:x86_64");
         ai.artifacts.append(rpm(QStringLiteral("libreoffice-core"), QStringLiteral("x86_64"),
                                 QStringLiteral("fedora"),
                                 {version(QStringLiteral("25.8.3"), QStringLiteral("fedora"))}));
@@ -832,7 +859,7 @@ void CatalogModel::loadFixtureCatalog(Catalog::CatalogStore *store)
                                         QStringLiteral("VLC"),
                                         QStringLiteral("Plays most multimedia files"),
                                         QStringLiteral("AudioVideo"));
-        const QString rpmId = QStringLiteral("rpm:vlc:x86_64:rpmfusion");
+        const QString rpmId = QStringLiteral("package:vlc:x86_64");
         ai.artifacts.append(rpm(QStringLiteral("vlc"), QStringLiteral("x86_64"),
                                 QStringLiteral("rpmfusion"),
                                 {version(QStringLiteral("3.0.23"), QStringLiteral("rpmfusion"),
@@ -846,7 +873,7 @@ void CatalogModel::loadFixtureCatalog(Catalog::CatalogStore *store)
                                         QStringLiteral("htop"),
                                         QStringLiteral("Interactive process viewer"),
                                         QStringLiteral("Utility"));
-        const QString rpmId = QStringLiteral("rpm:htop:x86_64:fedora");
+        const QString rpmId = QStringLiteral("package:htop:x86_64");
         ai.artifacts.append(rpm(QStringLiteral("htop"), QStringLiteral("x86_64"),
                                 QStringLiteral("fedora"),
                                 {version(QStringLiteral("3.4.0"), QStringLiteral("fedora"))}));

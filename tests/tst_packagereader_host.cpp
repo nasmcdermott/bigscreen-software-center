@@ -2,16 +2,16 @@
     SPDX-FileCopyrightText: 2026 Plasma Bigscreen Software Center contributors
     SPDX-License-Identifier: GPL-3.0-or-later
 
-    HOST INTEGRATION TESTS (ctest label `host`) — exercise the real rpmdb
-    and real Flatpak installations on this machine.
+    HOST INTEGRATION TESTS (ctest label `host`) — exercise PackageKit,
+    AppStream and real Flatpak installations on this machine.
 
     These are NOT part of the gating unit suite:
         ctest -LE host        # standard gate
         ctest -L host         # host integration only
 
     They assert read-only behavior against whatever is installed here, so
-    they must be tolerant of host variability: absence of rpmdb or of any
-    Flatpak installation is a skip, never a failure. No test refreshes,
+    they must be tolerant of host variability: unavailable PackageKit
+    capabilities or Flatpak installations are skips, never failures. No test refreshes,
     downloads, or mutates anything (D3 boundary).
 */
 
@@ -19,8 +19,11 @@
 
 #include "catalog/appstreampool.h"
 #include "catalog/packagereader.h"
+#include "catalog/packagekitreader.h"
 
-#include <QFile>
+#include <PackageKit/Daemon>
+#include <PackageKit/Transaction>
+#include <QSignalSpy>
 
 using namespace Catalog;
 
@@ -29,41 +32,55 @@ class PackageReaderHostTest : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
-    void rpmReadsInstalledPackages();
+    void packageKitEnumeratesInstalledPackages();
     void flatpakEnumeratesRefsAndRemotes();
     void appstreamMetadataExtracted();
 
-private:
-    static bool rpmDbPresent() { return QFile::exists(QStringLiteral("/var/lib/rpm")); }
 };
 
-void PackageReaderHostTest::rpmReadsInstalledPackages()
+void PackageReaderHostTest::packageKitEnumeratesInstalledPackages()
 {
-    if (!rpmDbPresent()) {
-        QSKIP("no rpmdb on this host");
-    }
-    QVector<InstalledPackage> packages;
-    QString error;
-    QVERIFY2(rpmInstalledPackages(&packages, &error), qPrintable(error));
-    QVERIFY(!packages.isEmpty()); // a Fedora machine always has packages
+    if (!PackageKit::Daemon::isRunning())
+        QSKIP("PackageKitQt does not report the daemon as running");
+    const auto roles = PackageKit::Daemon::roles();
+    const qulonglong getPackagesMask = qulonglong{1} << PackageKit::Transaction::RoleGetPackages;
+    if (!(roles & getPackagesMask))
+        QSKIP("PackageKit backend does not support GetPackages");
 
-    // spot-checks: core packages must be present with full identity; some
-    // oddities (e.g. gpg-pubkey entries) may lack arch — tolerate them, but
-    // the overwhelming majority must be complete
-    int complete = 0;
-    bool hasRpm = false, hasGlibc = false;
-    for (const InstalledPackage &p : packages) {
-        if (p.name == QLatin1String("rpm"))
-            hasRpm = true;
-        if (p.name == QLatin1String("glibc"))
-            hasGlibc = true;
-        if (!p.version.isEmpty() && !p.arch.isEmpty())
-            ++complete;
+    PackageKitReader reader;
+    QSignalSpy ready(&reader, &PackageKitReader::packagesReady);
+    reader.readPackages();
+    QTRY_VERIFY_WITH_TIMEOUT(!ready.isEmpty(), 120000);
+    QCOMPARE(ready.size(), 1);
+    if (!ready.first().at(0).toBool()) {
+        const QString error = ready.first().at(3).toString();
+        if (error.contains(QLatin1String("does not support installed-package enumeration"))
+            || error.contains(QLatin1String("Could not start PackageKit"))) {
+            QSKIP(qPrintable(error));
+        }
+        QFAIL(qPrintable(error));
     }
-    QVERIFY(hasRpm);
-    QVERIFY(hasGlibc);
-    QVERIFY2(complete > packages.size() * 95 / 100,
-             "expected >95% of packages to have version and arch");
+
+    const QString candidateError = ready.first().at(3).toString();
+    if (candidateError.contains(QLatin1String("does not support the NotInstalled filter")))
+        QSKIP(qPrintable(candidateError));
+    QVERIFY2(candidateError.isEmpty(), qPrintable(candidateError));
+
+    const auto installed = qvariant_cast<QVector<InstalledPackage>>(ready.first().at(1));
+    const auto available = qvariant_cast<QVector<InstalledPackage>>(ready.first().at(2));
+    QVERIFY(!installed.isEmpty());
+    for (const InstalledPackage &package : installed) {
+        QVERIFY(!package.name.isEmpty());
+        QVERIFY(!package.packageId.isEmpty());
+        QCOMPARE(package.packageId.split(QLatin1Char(';')).size(), 4);
+        QCOMPARE(package.name, package.packageId.section(QLatin1Char(';'), 0, 0));
+    }
+    for (const InstalledPackage &package : available) {
+        QVERIFY(!package.name.isEmpty());
+        QVERIFY(!package.packageId.isEmpty());
+        QCOMPARE(package.packageId.split(QLatin1Char(';')).size(), 4);
+        QCOMPARE(package.name, package.packageId.section(QLatin1Char(';'), 0, 0));
+    }
 }
 
 void PackageReaderHostTest::flatpakEnumeratesRefsAndRemotes()

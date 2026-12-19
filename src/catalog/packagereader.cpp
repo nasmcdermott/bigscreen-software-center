@@ -10,18 +10,14 @@
     "signals", which Qt's "#define signals public" otherwise rewrites.
 */
 
+#ifndef QT_NO_SIGNALS_SLOTS_KEYWORDS
 #define QT_NO_SIGNALS_SLOTS_KEYWORDS
+#endif
 
 #include "packagereader.h"
 
-#include <rpm/rpmlib.h>   // rpmReadConfigFiles
-#include <rpm/rpmts.h>    // transaction set = rpmdb handle here
-#include <rpm/rpmdb.h>
-#include <rpm/rpmver.h>   // rpmvercmp (moved out of rpmlib.h in rpm 6)
-
 #include <flatpak.h>
 
-#include <fcntl.h>
 #include <sys/stat.h>
 
 #include <QFile>
@@ -31,30 +27,6 @@ namespace Catalog
 
 namespace
 {
-qint64 rpmtdGetNumberForTag(Header h, rpmTag tag)
-{
-    rpmtd td = rpmtdNew();
-    if (!headerGet(h, tag, td, HEADERGET_MINMEM | HEADERGET_EXT)) {
-        rpmtdFree(td);
-        return 0;
-    }
-    const qint64 v = (td->type == RPM_INT32_TYPE || td->type == RPM_INT64_TYPE)
-        ? static_cast<qint64>(rpmtdGetNumber(td))
-        : 0;
-    rpmtdFree(td);
-    return v;
-}
-
-struct RpmDbGuard
-{
-    rpmts ts = nullptr;
-    ~RpmDbGuard()
-    {
-        if (ts)
-            rpmtsFree(ts);
-    }
-};
-
 void gerrorToQString(GError *e, QString *err)
 {
     if (e && err)
@@ -63,88 +35,6 @@ void gerrorToQString(GError *e, QString *err)
         g_error_free(e);
 }
 } // namespace
-
-bool rpmInstalledPackages(QVector<InstalledPackage> *out, QString *error)
-{
-    Q_ASSERT(out);
-    out->clear();
-
-    // Read-only, offline: config read + O_RDONLY database. No transaction
-    // element is ever added, no rpmtsRun is called (D3 boundary).
-    if (rpmReadConfigFiles(nullptr, nullptr) != 0) {
-        if (error)
-            *error = QStringLiteral("rpmReadConfigFiles failed");
-        return false;
-    }
-
-    RpmDbGuard guard;
-    guard.ts = rpmtsCreate();
-    if (!guard.ts) {
-        if (error)
-            *error = QStringLiteral("rpmtsCreate failed");
-        return false;
-    }
-    if (rpmtsOpenDB(guard.ts, O_RDONLY) != 0) {
-        if (error)
-            *error = QStringLiteral("rpmtsOpenDB(O_RDONLY) failed");
-        return false;
-    }
-
-    rpmdbMatchIterator mi = rpmtsInitIterator(guard.ts, RPMDBI_PACKAGES, nullptr, 0);
-    if (!mi) {
-        if (error)
-            *error = QStringLiteral("rpmdb iterator init failed");
-        return false;
-    }
-
-    Header h;
-    while ((h = rpmdbNextIterator(mi)) != nullptr) {
-        auto getString = [&](rpmTag tag) -> QString {
-            rpmtd td = rpmtdNew();
-            if (!headerGet(h, tag, td, HEADERGET_MINMEM | HEADERGET_EXT)) {
-                rpmtdFree(td);
-                return {};
-            }
-            // rpm 6: rpmtdGetString returns NULL for integer tags
-            // (RPMTAG_EPOCH is int32 — losing it made epoch-bearing
-            // packages look like phantom updates, see M2_REPORT); read
-            // numeric tag types through rpmtdGetNumber instead.
-            QString value;
-            switch (td->type) {
-            case RPM_INT8_TYPE:
-            case RPM_INT16_TYPE:
-            case RPM_INT32_TYPE:
-            case RPM_INT64_TYPE:
-                value = QString::number(rpmtdGetNumber(td));
-                break;
-            default:
-                value = QString::fromUtf8(rpmtdGetString(td));
-                break;
-            }
-            rpmtdFree(td);
-            return value;
-        };
-        InstalledPackage pkg;
-        pkg.name = getString(RPMTAG_NAME);
-        pkg.arch = getString(RPMTAG_ARCH);
-        // EVR is a computed extension tag; compose it explicitly from
-        // epoch/version/release so identity never depends on extension
-        // retrieval quirks (verified on rpm 6: bare EVR came back empty).
-        const QString epoch = getString(RPMTAG_EPOCH);
-        const QString version = getString(RPMTAG_VERSION);
-        const QString release = getString(RPMTAG_RELEASE);
-        pkg.version = (epoch.isEmpty() || epoch == QLatin1String("0"))
-            ? QStringLiteral("%1-%2").arg(version, release)
-            : QStringLiteral("%1:%2-%3").arg(epoch, version, release);
-        // sort-by metadata: installed size + install time (numeric tags)
-        pkg.sizeBytes = static_cast<qint64>(rpmtdGetNumberForTag(h, RPMTAG_SIZE));
-        pkg.installedAt = static_cast<qint64>(rpmtdGetNumberForTag(h, RPMTAG_INSTALLTIME));
-        if (!pkg.name.isEmpty())
-            out->append(pkg);
-    }
-    rpmdbFreeIterator(mi);
-    return true;
-}
 
 bool flatpakInstalledRefs(QVector<InstalledFlatpakRef> *out, QString *error)
 {

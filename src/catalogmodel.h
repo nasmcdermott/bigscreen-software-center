@@ -48,6 +48,7 @@ public:
         KindLabelRole,
         SourceIdRole,
         SourceOriginRole,
+        PackageDataRole,
         BranchRole,
         InstalledVersionRole, // highest installation of THIS artifact
         AvailableVersionRole,

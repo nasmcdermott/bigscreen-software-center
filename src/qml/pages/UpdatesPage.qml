@@ -10,8 +10,8 @@
     updatePackages(ONLY_TRUSTED) or, when the host enables
     UseOfflineUpdates, the downloadPackages + Offline::trigger path; a
     reboot banner replaces the list state once updates are staged. Rows
-    mirror their transaction state from transactionStore.rowStates (rpm
-    name is the D1 anchor; rpm:<name>:<arch>:<repo> comes from the row's
+    mirror their transaction state from transactionStore.rowStates (native
+    package name is the D1 anchor; package:<name>:<arch> comes from the row's
     artifactId).
 */
 
@@ -86,13 +86,13 @@ PageBase {
         list.navigate(dx, dy);
     }
 
-    // rpm artifact ids look like "rpm:<pkgName>:<arch>:<repoId>"; flatpak
-    // ids look like "flatpak:<remote>:app/<name>/<arch>/<branch>" — the
-    // store keys flatpak rows by the "app/<name>/<arch>/<branch>" ref
+    // Native package artifacts use "package:<name>:<arch>"; flatpak ids use
+    // "flatpak:<remote>:app/<name>/<arch>/<branch>" and key rows by the ref.
+    // The old rpm: fixture form remains accepted during test migration.
     function storeKeyFromArtifactId(artifactId) {
         if (!artifactId)
             return "";
-        if (artifactId.startsWith("rpm:")) {
+        if (artifactId.startsWith("package:") || artifactId.startsWith("rpm:")) {
             const parts = artifactId.split(":");
             return parts.length > 1 ? parts[1] : "";
         }

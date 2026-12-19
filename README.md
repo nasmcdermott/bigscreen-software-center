@@ -13,11 +13,11 @@ See [Limitations](#alpha-limitations).
 
 ## What it does
 
-- **Real catalog, no fake data.** Installed RPMs (read-only rpmdb),
-  installed Flatpak apps (system + user), AppStream metadata from a local
-  pool, and available-update candidates from the locally cached rpm-md
-  repositories are resolved into one canonical identity list (~7.7k entries
-  on a full Fedora 45 desktop).
+- **Real catalog, no fake data.** Installed and available native packages
+  are enumerated read-only through PackageKit; installed Flatpak apps (system
+  + user) and AppStream metadata from local state are resolved into one
+  canonical identity list. PackageKit candidates enrich existing or
+  AppStream-anchored package artifacts without defining app identity.
 - **Transactions through the platform, never around it.** Install, update,
   and remove go through PackageKit (RPM) and `FlatpakTransaction`
   (Flatpak). No dnf shell-outs, no application-owned privileged helpers, no
@@ -35,9 +35,9 @@ See [Limitations](#alpha-limitations).
   d-pad, Return, and Back alone. Focus is identity-anchored: background
   catalog refreshes never steal or drop focus. Rails and grids are
   virtualized, so a 7.7k catalog stays smooth.
-- **Updates & Sources.** Individually selectable updates (RPM + Flatpak),
-  refresh-cache action, and a truthful view of locally cached rpm-md
-  repositories and configured Flatpak remotes.
+- **Updates & Sources.** Individually selectable updates (native packages +
+  Flatpak), refresh-cache action, and a truthful view of configured native
+  sources and Flatpak remotes.
 - **Details & reviews.** Icons, summaries, descriptions, licenses,
   homepages, per-source origins, and ODRS ratings/reviews (read-only;
   submission is deferred).
@@ -54,8 +54,7 @@ See [Limitations](#alpha-limitations).
 
 Requires: Qt 6 (Core/Gui/Quick/QuickTest/Concurrent), ECM 6.14+, Kirigami 6,
 the `org.kde.bigscreen` QML module from plasma-bigscreen, AppStreamQt 1.1,
-packagekitqt6 1.1, and the development headers of rpm, flatpak, and libzstd
-(zchunk is optional, for `.zck` rpm-md metadata).
+packagekitqt6 1.1, and the development headers of flatpak.
 
 Verified against Fedora 45 (Qt 6.12, KF 6.33, plasma-bigscreen 6.8.4,
 rpm 6, flatpak 1.18, AppStream 1.1).
@@ -99,11 +98,11 @@ device's actual software:
 ## Architecture
 
 ```
-assembler (QtConcurrent worker, one build at a time, coalesced)
+catalog assembly (one build at a time, coalesced)
+  ├─ PackageKitReader           (async installed + not-installed package IDs)
   ├─ AppStream pool load        (local metadata, network-free)
-  ├─ packagereader              (rpmdb O_RDONLY; flatpak refs/remotes)
-  ├─ packageresolver            (§8 claim matrix → identities)
-  └─ rpmmcachereader            (cached rpm-md primary.xml.gz/.zck)
+  ├─ packagereader              (installed Flatpak refs/remotes)
+  └─ packageresolver            (AppStream/package claims → identities)
         │  single-state swap, diffed into change records
         ▼
 CatalogStore (owns identities; emits change records only)
@@ -120,8 +119,9 @@ CatalogIconProvider (image://catalog/<id>: AppStream cached icon file
 Key contracts (binding, from docs/M1_PLAN.md review):
 
 - **D1** — canonical metadata is resolved independently of installation
-  state; AppStream is not a package inventory: "not in AppStream ≠ not
-  available"; available RPM versions come only from the local rpm-md cache.
+  state. PackageKit package candidates enrich known package artifacts, but
+  do not create catalog identities; the fourth package-ID field remains
+  opaque transaction data, not source provenance.
 - **D2** — focus follows identity; on removal the nearest surviving row in
   the section, then the section default; background refreshes never steal
   focus (docs/FOCUS_GRAPH.md).

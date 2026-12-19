@@ -93,17 +93,17 @@ FocusScope {
                 const evrNewer = available !== "" && available !== installed
                     && art.compareVersionStrings(available, installed) > 0;
                 if (evrNewer) {
-                    out.push({ aid: a.artifactId, isFlatpak: !a.kindRpm,
+                    out.push({ aid: a.artifactId, isFlatpak: !a.kindPackageKit,
                                installed: installed, available: available,
-                               verb: "Update" });
+                               packageData: a.packageData, verb: "Update" });
                 }
-                out.push({ aid: a.artifactId, isFlatpak: !a.kindRpm,
+                out.push({ aid: a.artifactId, isFlatpak: !a.kindPackageKit,
                            installed: installed, available: available,
-                           verb: "Remove" });
+                           packageData: a.packageData, verb: "Remove" });
             } else if (available !== "") {
-                out.push({ aid: a.artifactId, isFlatpak: !a.kindRpm,
+                out.push({ aid: a.artifactId, isFlatpak: !a.kindPackageKit,
                            installed: "", available: available,
-                           verb: "Install" });
+                           packageData: a.packageData, verb: "Install" });
             }
         }
         return out;
@@ -143,7 +143,7 @@ FocusScope {
     function storeKeyForArtifact(artifactId) {
         if (!artifactId)
             return "";
-        if (artifactId.startsWith("rpm:")) {
+        if (artifactId.startsWith("package:") || artifactId.startsWith("rpm:")) {
             const parts = artifactId.split(":");
             return parts.length > 1 ? parts[1] : "";
         }
@@ -154,17 +154,18 @@ FocusScope {
         return "";
     }
 
-    // rpm package id: "name;version;arch;repo" — an empty repo field is
-    // valid; PackageKit resolves from the enabled repos the same way it
-    // does for Discover's resolver output
-    function rpmPackageId(artifactId, version) {
-        if (!artifactId || !artifactId.startsWith("rpm:"))
+    // PackageKit ID: "name;version;arch;data". An empty data field is
+    // valid; the backend resolves the enabled source. The old rpm: fixture
+    // form remains accepted during test-fixture migration.
+    function nativePackageId(artifactId, version, packageData) {
+        if (!artifactId || (!artifactId.startsWith("package:")
+                            && !artifactId.startsWith("rpm:")))
             return "";
-        const parts = artifactId.split(":"); // rpm:name:arch:repo
+        const parts = artifactId.split(":");
         const name = parts.length > 1 ? parts[1] : "";
         const arch = parts.length > 2 ? parts[2] : "";
-        const repo = parts.length > 3 ? parts[3] : "";
-        return name + ";" + version + ";" + arch + ";" + repo;
+        const data = parts.length > 3 ? parts[3] : "";
+        return name + ";" + version + ";" + arch + ";" + (packageData || data);
     }
 
     function flatpakRef(artifactId) {
@@ -183,7 +184,7 @@ FocusScope {
     // installed/available to pick the verb made IceCat's Remove run a
     // no-op update instead ("5:153.9.0-2" vs "153.9.0-2": same version
     // by EVR, different strings).
-    function runAction(aid, isFlatpak, verb, installed, available) {
+    function runAction(aid, isFlatpak, verb, installed, available, packageData) {
         if (!page.txs || page.txs.busy)
             return;
         if (isFlatpak) {
@@ -202,8 +203,8 @@ FocusScope {
         if (verb === "Remove") {
             // the version feeds id construction only — resolve-then-remove
             // matches by package name
-            const pkgId = page.rpmPackageId(aid,
-                installed !== "" ? installed : available);
+            const pkgId = page.nativePackageId(aid,
+                installed !== "" ? installed : available, packageData);
             if (pkgId !== "")
                 page.txs.removePackages([pkgId]);
             return;
@@ -213,11 +214,12 @@ FocusScope {
             // check; fall back to the artifact-derived id
             const key = page.storeKeyForArtifact(aid);
             const resolved = page.txs.packageIdForName(key);
-            const id = resolved !== "" ? resolved : page.rpmPackageId(aid, available);
+            const id = resolved !== "" ? resolved
+                : page.nativePackageId(aid, available, packageData);
             page.txs.updatePackages([id]);
             return;
         }
-        const pkgId = page.rpmPackageId(aid, available);
+        const pkgId = page.nativePackageId(aid, available, packageData);
         if (pkgId !== "")
             page.txs.installPackages([pkgId]);
     }
@@ -370,7 +372,7 @@ FocusScope {
                         actionButton.armed = false;
                         page.runAction(actionRow.aid, actionRow.isFlatpak,
                             actionRow.actionVerb, actionRow.modelData.installed,
-                            actionRow.modelData.available);
+                            actionRow.modelData.available, actionRow.modelData.packageData);
                     }
 
                     Bigscreen.Button {

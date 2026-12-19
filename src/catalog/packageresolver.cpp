@@ -61,24 +61,21 @@ Claim claimFor(const ResolverIndex &index, const QString &name)
     return claim;
 }
 
-Artifact makeRpmArtifact(const InstalledPackage &pkg)
+Artifact makePackageKitArtifact(const InstalledPackage &pkg)
 {
     Artifact a;
-    a.kind = ArtifactKind::Rpm;
+    a.kind = ArtifactKind::PackageKit;
     a.pkgName = pkg.name;
     a.arch = pkg.arch;
-    // rpmdb does not say which repository an installed package came from;
-    // repo-sourced candidates arrive with the rpm-md reader (task 5)
-    a.repoId.clear();
     a.sizeBytes = pkg.sizeBytes;
-    a.id = QStringLiteral("rpm:%1:%2:%3").arg(pkg.name, pkg.arch, a.repoId);
+    a.id = QStringLiteral("package:%1:%2").arg(pkg.name, pkg.arch);
     return a;
 }
 
-Installation makeRpmInstallation(const InstalledPackage &pkg, const QString &artifactId)
+Installation makePackageKitInstallation(const InstalledPackage &pkg, const QString &artifactId)
 {
     Installation inst;
-    inst.kind = ArtifactKind::Rpm;
+    inst.kind = ArtifactKind::PackageKit;
     inst.artifactKey = artifactId;
     inst.scope = Scope::System;
     inst.installedVersion = pkg.version;
@@ -141,12 +138,13 @@ void applyComponentMeta(AppIdentity &ai, const ComponentIndexEntry &c)
 
 // same artifact id (e.g. one flatpak ref installed system- AND user-wide)
 // is ONE artifact carrying several installations — never duplicated
-void appendArtifact(AppIdentity &ai, const Artifact &a)
+QString appendArtifact(AppIdentity &ai, const Artifact &a)
 {
     for (const Artifact &existing : ai.artifacts)
         if (existing.id == a.id)
-            return;
+            return existing.id;
     ai.artifacts.append(a);
+    return ai.artifacts.last().id;
 }
 
 void attachReleaseCandidate(AppIdentity &ai, const QString &version)
@@ -164,7 +162,7 @@ void attachReleaseCandidate(AppIdentity &ai, const QString &version)
 } // namespace
 
 QVector<AppIdentity> resolveCatalog(const ResolverIndex &index,
-                                    const QVector<InstalledPackage> &installedRpm,
+                                    const QVector<InstalledPackage> &installedPackages,
                                     const QVector<InstalledFlatpakRef> &installedFlatpak,
                                     ResolverStats *stats)
 {
@@ -189,26 +187,23 @@ QVector<AppIdentity> resolveCatalog(const ResolverIndex &index,
         return ai;
     };
 
-    // ---- installed RPM packages -> claims -> identities -------------------
-    // dedupe exact rpmdb repeats per (name, arch, version): one artifact +
-    // one installation per distinct EVR. Multiple installed VERSIONS of one
-    // package (kernels!) are real parallel state — collapsing them made the
-    // identity look older than the system and offered already-installed
-    // versions as updates.
+    // ---- installed PackageKit packages -> claims -> identities ------------
+    // Repeated package IDs share a stable artifact keyed only by package
+    // name and architecture; distinct installed versions remain installations.
     QHash<QString, InstalledPackage> byNameArch;
-    QVector<QString> rpmOrder;
-    for (const InstalledPackage &p : installedRpm) {
+    QVector<QString> packageOrder;
+    for (const InstalledPackage &p : installedPackages) {
         const QString key = p.name + QLatin1Char('/') + p.arch
             + QLatin1Char('/') + p.version;
         if (!byNameArch.contains(key)) {
             byNameArch.insert(key, p);
-            rpmOrder.append(key);
+            packageOrder.append(key);
         }
     }
 
     QSet<QString> claimedComponentIds;
     QSet<QString> ambiguousComponentIds;
-    for (const QString &key : rpmOrder) {
+    for (const QString &key : packageOrder) {
         const InstalledPackage &p = byNameArch.value(key);
         const Claim claim = claimFor(index, p.name);
 
@@ -217,8 +212,8 @@ QVector<AppIdentity> resolveCatalog(const ResolverIndex &index,
             AppIdentity &ai = identityFor(QStringLiteral("pkg:") + p.name,
                                           IdentityQuality::Weak, p.name);
             ai.appstreamCovered = false;
-            appendArtifact(ai, makeRpmArtifact(p));
-            addInstallation(ai, makeRpmInstallation(p, ai.artifacts.last().id));
+            const QString artifactId = appendArtifact(ai, makePackageKitArtifact(p));
+            addInstallation(ai, makePackageKitInstallation(p, artifactId));
             ++localStats.weak;
             continue;
         }
@@ -234,8 +229,8 @@ QVector<AppIdentity> resolveCatalog(const ResolverIndex &index,
                 ai.ambiguousCandidates.append(c.id);
                 ambiguousComponentIds.insert(c.id);
             }
-            appendArtifact(ai, makeRpmArtifact(p));
-            addInstallation(ai, makeRpmInstallation(p, ai.artifacts.last().id));
+            const QString artifactId = appendArtifact(ai, makePackageKitArtifact(p));
+            addInstallation(ai, makePackageKitInstallation(p, artifactId));
             ++localStats.ambiguous;
             continue;
         }
@@ -246,8 +241,8 @@ QVector<AppIdentity> resolveCatalog(const ResolverIndex &index,
         if (ai.name.isEmpty())
             ai.name = c.name;
         applyComponentMeta(ai, c);
-        appendArtifact(ai, makeRpmArtifact(p));
-        addInstallation(ai, makeRpmInstallation(p, ai.artifacts.last().id));
+        const QString artifactId = appendArtifact(ai, makePackageKitArtifact(p));
+        addInstallation(ai, makePackageKitInstallation(p, artifactId));
         claimedComponentIds.insert(c.id);
         ++localStats.strong;
     }
@@ -313,10 +308,10 @@ QVector<AppIdentity> resolveCatalog(const ResolverIndex &index,
         // component with explicit install sources is INSTALLABLE even though
         // nothing on the system references it. Without this, every
         // not-yet-installed app reported "no installable packages".
-        // rpm: pkgNames are recorded, not synthesized as artifacts — the
-        // assembler's rpm-md merge creates exact rpm:name:arch:repo artifacts
-        // only where a repo really provides the package (exact NEVRA for
-        // PackageKit ids). flatpak: bundle refs carry everything needed.
+        // Native package names are recorded here; the assembler adds stable
+        // package:name:arch artifacts only when its available-package source
+        // confirms that a package exists. Flatpak bundle refs carry their
+        // own artifact identity.
         for (const QString &pkg : c.packageNames) {
             if (!pkg.isEmpty() && !ai.availablePkgNames.contains(pkg))
                 ai.availablePkgNames.append(pkg);

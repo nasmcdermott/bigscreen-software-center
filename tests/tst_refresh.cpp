@@ -198,15 +198,19 @@ void RefreshTest::artifactsActionFieldsSurviveEvrEquivalence()
     ai.appstreamCovered = true;
 
     Artifact rpm;
-    rpm.kind = ArtifactKind::Rpm;
+    rpm.kind = ArtifactKind::PackageKit;
     rpm.pkgName = QStringLiteral("icecat");
     rpm.arch = QStringLiteral("x86_64");
-    rpm.repoId = QStringLiteral("updates");
-    rpm.id = QStringLiteral("rpm:icecat:x86_64:updates");
+    rpm.repoId.clear();
+    rpm.id = QStringLiteral("package:icecat:x86_64");
     Version cand;
     cand.version = QStringLiteral("153.9.0-2.rh1.fc45"); // epoch-less candidate
-    cand.sourceId = QStringLiteral("updates");
+    cand.packageData = QStringLiteral("opaque-backend-token");
     rpm.versions.append(cand);
+    Version announcement;
+    announcement.version = QStringLiteral("999.0");
+    announcement.sourceId = QStringLiteral("appstream");
+    rpm.versions.append(announcement);
     ai.artifacts.append(rpm);
 
     Installation inst;
@@ -234,7 +238,9 @@ void RefreshTest::artifactsActionFieldsSurviveEvrEquivalence()
                  QStringLiteral("2.10.0-1.fc45"), QStringLiteral("3.0.0-1.fc45")), -1);
     const QVariantMap a = sub.artifactAt(0);
     QCOMPARE(a.value("artifactId").toString(), rpm.id);
-    QCOMPARE(a.value("kindRpm").toBool(), true);
+    QCOMPARE(a.value("kindPackageKit").toBool(), true);
+    QCOMPARE(a.value("packageData").toString(), QStringLiteral("opaque-backend-token"));
+    QCOMPARE(a.value("sourceOrigin").toString(), QString());
     QCOMPARE(a.value("installedVersion").toString(),
              QStringLiteral("5:153.9.0-2.rh1.fc45"));
     QCOMPARE(a.value("availableVersion").toString(),

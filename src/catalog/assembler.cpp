@@ -3,132 +3,91 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include <algorithm>
 #include <cstdio>
-#include <QFile>
-#include <QRegularExpression>
+#include <QHash>
+#include <QMultiHash>
 #include "assembler.h"
 
 #include "appstreampool.h"
 #include "packagereader.h"
 #include "packageresolver.h"
-#include "rpmmcachereader.h"
 
 #include <QtConcurrent/QtConcurrentRun>
 
 namespace Catalog
 {
 
-namespace
+void mergePackageKitCandidates(
+    QVector<AppIdentity> &identities, const QVector<InstalledPackage> &candidates)
 {
-// rpm-md cache candidates enrich the identities' rpm artifacts with real
-// available versions per repository (M1 plan §4: AppStream is not a package
-// inventory). Candidates never CREATE listings — they only add versions to
-// artifacts of already-resolved identities. Update kind: conservative
-// Stable (plan §3; security tagging arrives with release urgency).
-void mergeRpmMdCandidates(QVector<AppIdentity> &identities, QString *error)
-{
-    QVector<RpmCandidate> candidates = rpmMdCandidates(defaultRpmMdCacheDirs(), error);
-    if (candidates.isEmpty())
-        return;
-
-    // libsolv cache generations are append-only: old-release builds (e.g.
-    // "1.28.9-1.fc44" in the updates cache of a system upgraded to 45)
-    // survive next to current entries. A package built for an older Fedora
-    // release is a downgrade on this system — never a candidate.
-    QString osRelease;
-    QFile osFile(QStringLiteral("/etc/os-release"));
-    if (osFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        while (!osFile.atEnd()) {
-            const QString line = QString::fromUtf8(osFile.readLine());
-            if (line.startsWith(QLatin1String("VERSION_ID="))) {
-                osRelease = line.mid(QLatin1String("VERSION_ID=").size())
-                                .trimmed()
-                                .remove(QLatin1Char('"'));
-                break;
-            }
-        }
-    }
-    bool ok = false;
-    const int osId = osRelease.toInt(&ok);
-    if (ok && osId > 0) {
-        static const QRegularExpression distTag(QStringLiteral("\\.fc(\\d+)\\b"));
-        candidates.removeIf([&](const RpmCandidate &c) {
-            const auto m = distTag.match(c.version);
-            const int tagId = m.hasMatch() ? m.captured(1).toInt() : osId;
-            return tagId < osId;
-        });
-        if (candidates.isEmpty())
-            return;
-    }
-
-    QMultiHash<QString, const RpmCandidate *> byName;
+    QMultiHash<QString, const InstalledPackage *> byName;
     byName.reserve(candidates.size());
-    for (const RpmCandidate &c : candidates)
-        byName.insert(c.name, &c);
+    for (const InstalledPackage &candidate : candidates)
+        byName.insert(candidate.name, &candidate);
 
-    for (AppIdentity &ai : identities) {
-        for (Artifact &a : ai.artifacts) {
-            if (a.kind != ArtifactKind::Rpm)
+    const auto matchingCandidates = [&byName](const QString &name) {
+        auto matches = byName.values(name);
+        std::sort(matches.begin(), matches.end(), [](const InstalledPackage *left,
+                                                      const InstalledPackage *right) {
+            if (left->arch != right->arch)
+                return left->arch < right->arch;
+            const int versionOrder = compareVersions(left->version, right->version);
+            if (versionOrder != 0)
+                return versionOrder < 0;
+            return left->packageData < right->packageData;
+        });
+        return matches;
+    };
+
+    const auto appendCandidate = [](Artifact &artifact, const InstalledPackage &candidate) {
+        Version version;
+        version.version = candidate.version;
+        version.packageData = candidate.packageData;
+        version.updateKind = UpdateKind::Stable;
+        if (!artifact.versions.contains(version))
+            artifact.versions.append(version);
+    };
+
+    for (AppIdentity &identity : identities) {
+        // Candidate results can enrich known native artifacts, including
+        // weak identities without AppStream coverage.
+        for (Artifact &artifact : identity.artifacts) {
+            if (artifact.kind != ArtifactKind::PackageKit)
                 continue;
-            const auto matched = byName.values(a.pkgName);
-            for (const RpmCandidate *c : matched) {
-                if (!a.arch.isEmpty() && !c->arch.isEmpty() && c->arch != a.arch)
+            for (const InstalledPackage *candidate : matchingCandidates(artifact.pkgName)) {
+                if (!artifact.arch.isEmpty() && !candidate->arch.isEmpty()
+                    && candidate->arch != artifact.arch)
                     continue;
-                Version v;
-                v.version = c->version;
-                v.sourceId = c->repo;
-                v.updateKind = UpdateKind::Stable;
-                bool exists = false;
-                for (const Version &existing : a.versions)
-                    if (existing.version == v.version && existing.sourceId == v.sourceId)
-                        exists = true;
-                if (!exists)
-                    a.versions.append(v);
+                appendCandidate(artifact, *candidate);
             }
         }
 
-        // Available-only synthesis (desktop-Discover parity): AppStream
-        // <pkgname> sources of uninstalled identities become exact
-        // rpm:name:arch:repo artifacts where a repo actually provides the
-        // package — exact NEVRA so the PackageKit install id is the same one
-        // the update flow uses. Identities with NO artifact for the package
-        // get a new one; identities whose existing rpm artifact lacks a
-        // version for this candidate get the version appended.
-        for (const QString &pkg : ai.availablePkgNames) {
-            const auto matched = byName.values(pkg);
-            for (const RpmCandidate *c : matched) {
-                const QString aid =
-                    QStringLiteral("rpm:%1:%2:%3").arg(pkg, c->arch, c->repo);
-                Artifact *target = nullptr;
-                for (Artifact &a : ai.artifacts)
-                    if (a.id == aid || (a.kind == ArtifactKind::Rpm
-                                        && a.pkgName == pkg && a.arch.isEmpty()))
-                        target = &a;
-                if (!target) {
-                    Artifact a;
-                    a.kind = ArtifactKind::Rpm;
-                    a.pkgName = pkg;
-                    a.arch = c->arch;
-                    a.repoId = c->repo;
-                    a.id = aid;
-                    ai.artifacts.append(a);
-                    target = &ai.artifacts.last();
+        // AppStream package claims may create artifacts only when PackageKit
+        // confirms an available package. Package IDs remain exact transaction
+        // inputs; the backend-defined fourth field is not repository identity.
+        for (const QString &packageName : identity.availablePkgNames) {
+            for (const InstalledPackage *candidate : matchingCandidates(packageName)) {
+                const QString artifactId = QStringLiteral("package:%1:%2")
+                    .arg(packageName, candidate->arch);
+                Artifact *artifact = nullptr;
+                for (Artifact &existing : identity.artifacts)
+                    if (existing.id == artifactId)
+                        artifact = &existing;
+                if (!artifact) {
+                    Artifact created;
+                    created.kind = ArtifactKind::PackageKit;
+                    created.pkgName = packageName;
+                    created.arch = candidate->arch;
+                    created.id = artifactId;
+                    identity.artifacts.append(created);
+                    artifact = &identity.artifacts.last();
                 }
-                Version v;
-                v.version = c->version;
-                v.sourceId = c->repo;
-                v.updateKind = UpdateKind::Stable;
-                bool exists = false;
-                for (const Version &existing : target->versions)
-                    if (existing.version == v.version && existing.sourceId == v.sourceId)
-                        exists = true;
-                if (!exists)
-                    target->versions.append(v);
+                appendCandidate(*artifact, *candidate);
             }
         }
     }
 }
-} // namespace
 
 CatalogAssembler::CatalogAssembler(CatalogStore *store, QObject *parent)
     : QObject(parent)
@@ -136,9 +95,14 @@ CatalogAssembler::CatalogAssembler(CatalogStore *store, QObject *parent)
 {
     connect(&m_watcher, &QFutureWatcher<Result>::finished, this,
             &CatalogAssembler::onBuildFinished);
+    connect(&m_packageReader, &PackageKitReader::packagesReady, this,
+            &CatalogAssembler::onPackagesReady);
 }
 
-CatalogAssembler::Result CatalogAssembler::buildCatalog()
+CatalogAssembler::Result CatalogAssembler::buildCatalog(
+    const QVector<InstalledPackage> &installedPackages,
+    const QVector<InstalledPackage> &availablePackages,
+    const QString &candidateError)
 {
     Result result;
 
@@ -147,25 +111,22 @@ CatalogAssembler::Result CatalogAssembler::buildCatalog()
     if (!pool.load(&result.error))
         return result; // ok=false, error filled
 
-    // 2. Installed system state (read-only, D3)
-    QVector<InstalledPackage> rpm;
-    if (!rpmInstalledPackages(&rpm, &result.error))
-        return result;
+    // 2. Installed Flatpak state (read-only, D3). Native package state was
+    // queried asynchronously through PackageKit on the owning thread.
     QVector<InstalledFlatpakRef> flatpakRefs;
     if (!flatpakInstalledRefs(&flatpakRefs, &result.error))
         return result;
 
     // 3. Resolution into identities (plan §8 matrix)
     const ResolverIndex index = buildResolverIndex(pool.desktopAppEntries());
-    result.identities = resolveCatalog(index, rpm, flatpakRefs);
+    result.identities = resolveCatalog(index, installedPackages, flatpakRefs);
 
-    // 4. Available rpm candidates from the local rpm-md caches (per-repo
-    // failures are tolerated inside the reader; availability unknown stays
-    // unknown per plan §7)
-    QString candidateError;
-    mergeRpmMdCandidates(result.identities, &candidateError);
+    // 4. PackageKit available candidates enrich only AppStream-anchored or
+    // already-installed package artifacts. A failed candidate query degrades
+    // available actions without discarding successfully enumerated state.
+    mergePackageKitCandidates(result.identities, availablePackages);
     if (!candidateError.isEmpty() && result.error.isEmpty())
-        result.error = candidateError; // still ok=true — degraded, not failed
+        result.error = candidateError;
 
     // available-only synthesis creates artifacts from AppStream <pkgname>/
     // <bundle> relationships before the merge; where no repo/remote actually
@@ -202,20 +163,44 @@ void CatalogAssembler::assemble()
     m_running = true;
     Q_EMIT runningChanged();
     m_buildClock.start();
-    m_watcher.setFuture(QtConcurrent::run([this]() -> Result {
-        return m_buildFn ? m_buildFn() : buildCatalog();
-    }));
+    if (m_buildFn) {
+        m_watcher.setFuture(QtConcurrent::run([this]() -> Result {
+            return m_buildFn();
+        }));
+        return;
+    }
+    m_packageReader.readPackages();
+}
+
+void CatalogAssembler::onPackagesReady(bool ok,
+                                       const QVector<InstalledPackage> &installedPackages,
+                                       const QVector<InstalledPackage> &availablePackages,
+                                       const QString &candidateError)
+{
+    if (!ok) {
+        Result result;
+        result.error = candidateError;
+        finishBuild(result); // preserve the last-good catalog
+        return;
+    }
+    m_watcher.setFuture(QtConcurrent::run(
+        [installedPackages, availablePackages, candidateError]() -> Result {
+            return buildCatalog(installedPackages, availablePackages, candidateError);
+        }));
 }
 
 void CatalogAssembler::onBuildFinished()
 {
+    finishBuild(m_watcher.result());
+}
+
+void CatalogAssembler::finishBuild(const Result &result)
+{
     m_running = false;
     Q_EMIT runningChanged();
-    const Result result = m_watcher.result();
-    // plan §6: per-build timing line (build phase + swap apply, ms)
+    // plan §6: per-build timing line (query + build phase + swap apply, ms)
     fprintf(stderr, "SCPERF build=%lldms identities=%d ok=%d\n",
-            (long long)m_buildClock.elapsed(),
-            result.identities.size(), result.ok ? 1 : 0);
+            (long long)m_buildClock.elapsed(), result.identities.size(), result.ok ? 1 : 0);
     if (result.ok) {
         // single-state swap diffed into granular change records; store
         // mutation happens here on the GUI thread (plan §6.1/§6.7)

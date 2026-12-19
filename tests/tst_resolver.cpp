@@ -93,7 +93,7 @@ void ResolverTest::onePackageOneComponentIsStrong()
     QCOMPARE(int(ai->quality), int(IdentityQuality::Strong));
     QVERIFY(ai->appstreamCovered);
     QCOMPARE(ai->artifacts.size(), 1);
-    QCOMPARE(ai->artifacts.first().kind, ArtifactKind::Rpm);
+    QCOMPARE(ai->artifacts.first().kind, ArtifactKind::PackageKit);
     QCOMPARE(ai->artifacts.first().pkgName, QStringLiteral("appone"));
     QCOMPARE(ai->installations.size(), 1);
     QCOMPARE(ai->installations.first().installedVersion, QStringLiteral("1.0"));
@@ -172,7 +172,7 @@ void ResolverTest::flatpakRefMergesWithRpmArtifact()
     const AppIdentity &ai = out.first();
     QCOMPARE(ai.id, QStringLiteral("org.mozilla.firefox.desktop"));
     QCOMPARE(int(ai.quality), int(IdentityQuality::Strong));
-    QCOMPARE(ai.artifacts.size(), 2); // one RPM + one Flatpak (acceptance 1)
+    QCOMPARE(ai.artifacts.size(), 2); // one native package + one Flatpak (acceptance 1)
     QCOMPARE(ai.installations.size(), 2);
     QVERIFY(ai.hasInstallation());
 
@@ -221,7 +221,7 @@ void ResolverTest::multiArchProducesDistinctArtifacts()
         idx, {pkg(QStringLiteral("thing"), QStringLiteral("1.0"), QStringLiteral("x86_64")),
               pkg(QStringLiteral("thing"), QStringLiteral("1.0"), QStringLiteral("i686"))}, {});
     QCOMPARE(out.size(), 1);
-    QCOMPARE(out.first().artifacts.size(), 2); // rpm:name:arch:repo distinct ids
+    QCOMPARE(out.first().artifacts.size(), 2); // stable package:name:arch distinct ids
     QCOMPARE(out.first().installations.size(), 2);
 }
 

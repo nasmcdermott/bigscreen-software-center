@@ -21,7 +21,6 @@ find_package(ZLIB REQUIRED)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
     pkg_check_modules(FLATPAK IMPORTED_TARGET flatpak)
-    pkg_check_modules(RPM IMPORTED_TARGET rpm)
 endif()
 find_path(ZCK_INCLUDE_DIR zck.h)
 find_library(ZCK_LIBRARY zck)
@@ -68,6 +67,7 @@ add_executable(softwarecenter
     src/ui/uisettings.cpp
     src/ui/uisettings.h
     src/catalog/packagereader.cpp
+    src/catalog/packagekitreader.cpp
     src/catalog/rpmmcachereader.cpp
     src/appicons.cpp
     src/appicons.h
@@ -106,7 +106,7 @@ qt6_add_resources(softwarecenter "qml"
 target_include_directories(softwarecenter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(softwarecenter PRIVATE
     Qt6::Core Qt6::Concurrent Qt6::Gui Qt6::Quick Qt6::DBus Qt6::Network
-    AppStreamQt PkgConfig::FLATPAK PkgConfig::RPM ZLIB::ZLIB PkgConfig::ZSTD
+    AppStreamQt PkgConfig::FLATPAK ZLIB::ZLIB PkgConfig::ZSTD
     PK::packagekitqt6
 )
 if(SC_HAVE_ZCK)
@@ -120,7 +120,8 @@ enable_testing()
 
 # ---------------------------------------------------------- transactions test
 add_executable(tst_transactions tests/tst_transactions.cpp
-    src/transactions/pkclient.cpp src/transactions/flatpakbridge.cpp src/transactions/transactionstore.cpp)
+    src/transactions/pkclient.cpp src/transactions/flatpakbridge.cpp src/transactions/transactionstore.cpp
+    src/catalog/packagekitreader.cpp)
 target_include_directories(tst_transactions PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(tst_transactions PRIVATE Qt6::Test Qt6::Core Qt6::DBus
     PK::packagekitqt6 PkgConfig::FLATPAK)
@@ -130,12 +131,12 @@ add_executable(tst_edgecases tests/tst_edgecases.cpp
     src/catalogmodel.cpp src/sourcemodel.cpp
     src/catalog/catalogstore.cpp src/catalog/catalogtypes.cpp
     src/catalog/assembler.cpp src/catalog/appstreampool.cpp
-    src/catalog/packagereader.cpp src/catalog/packageresolver.cpp
-    src/catalog/rpmmcachereader.cpp)
+    src/catalog/packagereader.cpp src/catalog/packagekitreader.cpp
+    src/catalog/packageresolver.cpp src/catalog/rpmmcachereader.cpp)
 target_compile_definitions(tst_edgecases PRIVATE QT_NO_SIGNALS_SLOTS_KEYWORDS)
 target_include_directories(tst_edgecases PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(tst_edgecases PRIVATE Qt6::Test Qt6::Core Qt6::Concurrent
-    Qt6::Gui Qt6::DBus AppStreamQt PkgConfig::FLATPAK PkgConfig::RPM ZLIB::ZLIB)
+    Qt6::Gui Qt6::DBus AppStreamQt PK::packagekitqt6 PkgConfig::FLATPAK ZLIB::ZLIB)
 if(SC_HAVE_ZCK)
     target_compile_definitions(tst_edgecases PRIVATE SC_HAVE_ZCK)
     target_include_directories(tst_edgecases PRIVATE ${ZCK_INCLUDE_DIR})
@@ -149,7 +150,7 @@ add_executable(tst_catalog tests/tst_catalog.cpp
 target_compile_definitions(tst_catalog PRIVATE QT_NO_SIGNALS_SLOTS_KEYWORDS)
 target_include_directories(tst_catalog PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(tst_catalog PRIVATE Qt6::Test Qt6::Core Qt6::Gui
-    Qt6::Concurrent Qt6::DBus PkgConfig::FLATPAK PkgConfig::RPM ZLIB::ZLIB)
+    Qt6::Concurrent Qt6::DBus PkgConfig::FLATPAK ZLIB::ZLIB)
 if(SC_HAVE_ZCK)
     target_compile_definitions(tst_catalog PRIVATE SC_HAVE_ZCK)
     target_include_directories(tst_catalog PRIVATE ${ZCK_INCLUDE_DIR})
@@ -171,7 +172,7 @@ add_executable(tst_sourcetoggle tests/tst_sourcetoggle.cpp src/sourcemodel.cpp
 target_compile_definitions(tst_sourcetoggle PRIVATE QT_NO_SIGNALS_SLOTS_KEYWORDS)
 target_include_directories(tst_sourcetoggle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(tst_sourcetoggle PRIVATE Qt6::Test Qt6::Core Qt6::Concurrent
-    Qt6::DBus PkgConfig::FLATPAK PkgConfig::RPM ZLIB::ZLIB PkgConfig::ZSTD)
+    Qt6::DBus PkgConfig::FLATPAK ZLIB::ZLIB PkgConfig::ZSTD)
 add_test(NAME sourcetoggle COMMAND tst_sourcetoggle)
 
 # M1 task 4: resolver matrix (unit, gating) + assembler (host)
@@ -203,12 +204,12 @@ add_test(NAME appicons COMMAND tst_appicons)
 
 add_executable(tst_assembler_host tests/tst_assembler_host.cpp
     src/catalog/appstreampool.cpp src/catalog/assembler.cpp
-    src/catalog/packagereader.cpp src/catalog/packageresolver.cpp
+    src/catalog/packagereader.cpp src/catalog/packagekitreader.cpp src/catalog/packageresolver.cpp
     src/catalog/rpmmcachereader.cpp
     src/catalog/catalogstore.cpp src/catalog/catalogtypes.cpp)
 target_include_directories(tst_assembler_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(tst_assembler_host PRIVATE Qt6::Test Qt6::Concurrent AppStreamQt
-    PkgConfig::FLATPAK PkgConfig::RPM ZLIB::ZLIB)
+    PK::packagekitqt6 PkgConfig::FLATPAK ZLIB::ZLIB)
 if(SC_HAVE_ZCK)
     target_compile_definitions(tst_assembler_host PRIVATE SC_HAVE_ZCK)
     target_include_directories(tst_assembler_host PRIVATE ${ZCK_INCLUDE_DIR})
@@ -219,12 +220,14 @@ set_tests_properties(assembler_host PROPERTIES LABELS "host" TIMEOUT "300")
 
 # M1 task 3: read-only package state reader. Host integration tests carry
 # the `host` label and are excluded from the standard gate: ctest -LE host.
-# Compiled only when the rpm/flatpak devel packages are present.
-if(FLATPAK_FOUND AND RPM_FOUND)
+# Compiled when the Flatpak development package is present.
+if(FLATPAK_FOUND)
     add_executable(tst_packagereader_host tests/tst_packagereader_host.cpp
         src/catalog/packagereader.cpp src/catalog/appstreampool.cpp)
     target_include_directories(tst_packagereader_host PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(tst_packagereader_host PRIVATE Qt6::Test AppStreamQt PkgConfig::FLATPAK PkgConfig::RPM)
+    target_sources(tst_packagereader_host PRIVATE src/catalog/packagekitreader.cpp)
+    target_link_libraries(tst_packagereader_host PRIVATE Qt6::Test AppStreamQt
+        PK::packagekitqt6 PkgConfig::FLATPAK)
     add_test(NAME packagereader_host COMMAND tst_packagereader_host)
     set_tests_properties(packagereader_host PROPERTIES LABELS "host")
 endif()
@@ -239,12 +242,12 @@ foreach(TEST_INTEGRATION navigation layout refresh)
         src/catalogmodel.cpp src/sourcemodel.cpp
         src/catalog/catalogstore.cpp src/catalog/catalogtypes.cpp
         src/catalog/assembler.cpp src/catalog/appstreampool.cpp
-        src/catalog/packagereader.cpp src/catalog/packageresolver.cpp
+        src/catalog/packagereader.cpp src/catalog/packagekitreader.cpp src/catalog/packageresolver.cpp
         src/catalog/rpmmcachereader.cpp)
     target_compile_definitions(tst_${TEST_INTEGRATION} PRIVATE QT_NO_SIGNALS_SLOTS_KEYWORDS)
     target_include_directories(tst_${TEST_INTEGRATION} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(tst_${TEST_INTEGRATION} PRIVATE Qt6::Test Qt6::Quick
-        Qt6::Concurrent Qt6::DBus AppStreamQt PK::packagekitqt6 PkgConfig::FLATPAK PkgConfig::RPM ZLIB::ZLIB)
+        Qt6::Concurrent Qt6::DBus AppStreamQt PK::packagekitqt6 PkgConfig::FLATPAK ZLIB::ZLIB)
     if(SC_HAVE_ZCK)
         target_compile_definitions(tst_${TEST_INTEGRATION} PRIVATE SC_HAVE_ZCK)
         target_include_directories(tst_${TEST_INTEGRATION} PRIVATE ${ZCK_INCLUDE_DIR})
@@ -291,8 +294,8 @@ add_test(NAME uisettings COMMAND tst_uisettings)
 add_executable(sctake-screenshot tools/screenshot/main.cpp
     src/catalogmodel.cpp src/sourcemodel.cpp src/catalog/catalogstore.cpp src/catalog/catalogtypes.cpp
     src/catalog/assembler.cpp src/catalog/appstreampool.cpp
-    src/catalog/packagereader.cpp src/catalog/packageresolver.cpp
-    src/catalog/rpmmcachereader.cpp src/ui/uisettings.cpp src/appicons.cpp
+    src/catalog/packagereader.cpp src/catalog/packagekitreader.cpp
+    src/catalog/packageresolver.cpp src/catalog/rpmmcachereader.cpp src/ui/uisettings.cpp src/appicons.cpp
     src/transactions/pkclient.cpp src/transactions/flatpakbridge.cpp
     src/transactions/transactionstore.cpp src/reviews/odrsclient.cpp
     src/featured/featuredmodel.cpp src/recommendations/odrsrankmodel.cpp)
@@ -300,7 +303,7 @@ target_compile_definitions(sctake-screenshot PRIVATE QT_NO_SIGNALS_SLOTS_KEYWORD
 target_include_directories(sctake-screenshot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set_target_properties(sctake-screenshot PROPERTIES AUTOMOC ON)
 target_link_libraries(sctake-screenshot PRIVATE Qt6::Quick Qt6::Concurrent Qt6::DBus
-    AppStreamQt PkgConfig::FLATPAK PkgConfig::RPM ZLIB::ZLIB PK::packagekitqt6)
+    AppStreamQt PkgConfig::FLATPAK ZLIB::ZLIB PK::packagekitqt6)
 if(SC_HAVE_ZCK)
     target_compile_definitions(sctake-screenshot PRIVATE SC_HAVE_ZCK)
     target_include_directories(sctake-screenshot PRIVATE ${ZCK_INCLUDE_DIR})
