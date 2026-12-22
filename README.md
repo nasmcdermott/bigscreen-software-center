@@ -1,8 +1,10 @@
-# bigscreen-software-center
+# Bigscreen Discover
 
-A TV / remote-first software center for Fedora Linux running KDE Plasma
-Bigscreen, built on the same package backends as desktop Discover —
-PackageKit and libflatpak — with a curated, 10-foot-UI Home.
+A TV / remote-first software center for Linux running KDE Plasma Bigscreen.
+Backends match KDE desktop Discover's coverage: native packages and sources
+through PackageKit, Flatpak state/remotes/transactions through libflatpak,
+Snap state/transactions through snapd-qt, firmware updates through libfwupd
+(fwupd 2.x async API), plus KF6 KNewStuff for community content.
 
 **Status: alpha.** Core browsing, navigation, and transactions work end to
 end on a real Fedora system; the edges (review submission, offline-update
@@ -13,16 +15,22 @@ See [Limitations](#alpha-limitations).
 
 ## What it does
 
-- **Real catalog, no fake data.** Installed and available native packages
-  are enumerated read-only through PackageKit; installed Flatpak apps (system
-  + user) and AppStream metadata from local state are resolved into one
-  canonical identity list. PackageKit candidates enrich existing or
-  AppStream-anchored package artifacts without defining app identity.
-- **Transactions through the platform, never around it.** Install, update,
-  and remove go through PackageKit (RPM) and `FlatpakTransaction`
-  (Flatpak). No dnf shell-outs, no application-owned privileged helpers, no
-  repository modification. RPM Fargo-style offline updates follow whatever
-  PackageKit is configured for.
+- **Real catalog, no fake data.** Native update eligibility comes from
+  PackageKit's bounded update query — PackageKit/libsolv, not the UI, is
+  authoritative. Installed and available native package state comes from
+  PackageKit `resolve()` over exactly the package names AppStream claims —
+  Discover's approach. Full installed-package enumeration is deliberately
+  never used: one D-Bus signal per package floods the client and the bus
+  broker disconnects it, after which every PackageKit call in the process
+  fails. Installed Flatpak apps (system + user) and AppStream metadata are
+  resolved into one canonical identity list. Candidate data enriches known
+  artifacts without defining app identity. Available Snap Store listings are
+  fetched by the Snap Store model on the Discover page, not serially during
+  catalog load.
+- **Transactions through the platform, never around it.** Native package
+  install, update, remove and repository operations go through PackageKit;
+  Flatpak operations go through `FlatpakTransaction`/libflatpak. No raw
+  package-manager shell-outs or app-owned privileged helpers.
 - **Discover-shaped Home.** A featured banner synced from the same
   `featured-5.9.json` that desktop Discover's carousel uses, plus Most
   Popular / Editor's Choice / Highest-Rated rails ranked with KDE's public
@@ -35,9 +43,17 @@ See [Limitations](#alpha-limitations).
   d-pad, Return, and Back alone. Focus is identity-anchored: background
   catalog refreshes never steal or drop focus. Rails and grids are
   virtualized, so a 7.7k catalog stays smooth.
-- **Updates & Sources.** Individually selectable updates (native packages +
-  Flatpak), refresh-cache action, and a truthful view of configured native
-  sources and Flatpak remotes.
+- **Updates & Sources.** Native update eligibility comes from PackageKit;
+  Flatpak update eligibility comes from libflatpak; snap updates come from
+  snapd's refreshable set. Snap Store featured content and search appear
+  inside the Discover page with the same stable snap:<name> identities; firmware updates
+  come from fwupd and apply per device — never as fake app rows. Sources
+  shows PackageKit repositories and Flatpak remotes with backend-reported
+  enabled state.
+- **Community content.** KF6 KNewStuff browses wallpapers, icon themes,
+  cursor themes, and color schemes through an allowlisted set of installed
+  KNewStuff configs. Result details and each download variant are selectable
+  with the remote; KNewStuff owns downloads and installation.
 - **Details & reviews.** Icons, summaries, descriptions, licenses,
   homepages, per-source origins, and ODRS ratings/reviews (read-only;
   submission is deferred).
@@ -50,14 +66,39 @@ See [Limitations](#alpha-limitations).
 | Return / Enter | Open the focused app / activate |
 | Back (Escape) | Dialog → detail → page → rail → quit |
 
+## Install & updates
+
+No manual downloads needed: add my signed package repository once (a safe,
+one-time step that only registers a download source for this app and its
+updates), and afterwards your normal `dnf upgrade` / `apt upgrade` brings
+new versions automatically.
+
+```bash
+# Fedora / RHEL (RPM)
+sudo dnf5 config-manager addrepo --from-repofile=https://nasmcdermott.github.io/packages/rpm/nasmcdermott.repo
+sudo dnf install bigscreen-software-center
+
+# Debian / Ubuntu (deb)
+curl -fsSL https://nasmcdermott.github.io/packages/apt/KEY.gpg | sudo tee /usr/share/keyrings/nasmcdermott.gpg > /dev/null
+echo "deb [signed-by=/usr/share/keyrings/nasmcdermott.gpg] https://nasmcdermott.github.io/packages/apt stable main" | sudo tee /etc/apt/sources.list.d/nasmcdermott.list
+sudo apt update && sudo apt install bigscreen-software-center
+```
+
+Built from this repository by the
+[nasmcdermott/packages](https://github.com/nasmcdermott/packages) release
+pipeline.
+
 ## Build
 
-Requires: Qt 6 (Core/Gui/Quick/QuickTest/Concurrent), ECM 6.14+, Kirigami 6,
-the `org.kde.bigscreen` QML module from plasma-bigscreen, AppStreamQt 1.1,
-packagekitqt6 1.1, and the development headers of flatpak.
+Requires: Qt 6 (Core/Gui/Quick/QuickTest/Concurrent/DBus/Network), ECM 6.14+,
+Kirigami 6, the `org.kde.bigscreen` QML module from plasma-bigscreen,
+KF6 KNewStuff 6.9+, AppStreamQt 1.1, packagekitqt6 1.1, snapd-qt, fwupd 2.x,
+and the development headers of flatpak.
 
-Verified against Fedora 45 (Qt 6.12, KF 6.33, plasma-bigscreen 6.8.4,
-rpm 6, flatpak 1.18, AppStream 1.1).
+Build and host tests have been verified on Fedora 45 (Qt 6.12, KF 6.33,
+plasma-bigscreen 6.8.4, PackageKit, Flatpak 1.18, AppStream 1.1). Native
+backend behavior on other distributions depends on their PackageKit backend
+and has not been host-verified here.
 
     cmake -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build
@@ -70,7 +111,7 @@ or launch from the Bigscreen launcher via the `.desktop` entry in `data/`.
 
 ## Tests
 
-    ctest --test-dir build --output-on-failure     # gating suite (17 suites)
+    ctest --test-dir build --output-on-failure     # gating suite
 
 The gating suite is host-independent (synthetic catalogs, offscreen QML
 windows). `host`-labeled tests (`assembler_host`, `packagereader_host`) run
@@ -98,10 +139,10 @@ device's actual software:
 ## Architecture
 
 ```
-catalog assembly (one build at a time, coalesced)
-  ├─ PackageKitReader           (async installed + not-installed package IDs)
-  ├─ AppStream pool load        (local metadata, network-free)
-  ├─ packagereader              (installed Flatpak refs/remotes)
+catalog assembly (one build at a time, coalesced, deadline-bounded)
+  ├─ PackageKitReader           (bounded update query + AppStream-claim resolve)
+  ├─ AppStream pool load        (installed AppStream metadata)
+  ├─ packagereader              (Flatpak refs, update candidates and remotes)
   └─ packageresolver            (AppStream/package claims → identities)
         │  single-state swap, diffed into change records
         ▼
@@ -110,8 +151,12 @@ CatalogStore (owns identities; emits change records only)
 CatalogModel / CatalogFilterModel (sole QAIM-notification caller;
         count Q_PROPERTY for QML empty-state bindings)
         ▼
-QML shell (7 sections, identity-anchored focus)
-        ▼
+QML shell (8 sections, identity-anchored focus)
+        ├─ SnapStoreModel (snapd featured/search; stable snap:<name> identity)
+        │    └─ Discover page: Snap Store grid under the shared search
+        └─ KF6 KNewStuff Engine + ItemsModel
+             └─ allowlisted community content with remote-selectable downloads
+
 CatalogIconProvider (image://catalog/<id>: AppStream cached icon file
   → theme icon → empty image; letter tile stays in the card)
 ```
@@ -130,8 +175,11 @@ Key contracts (binding, from docs/M1_PLAN.md review):
   Forbidden APIs remain enumerated in M1_PLAN.md §5.1.
 
 Visibility policy: Home and Discover list identities that are
-AppStream-covered or have a Flatpak artifact; weak rpm-only package
-identities (kernels, fonts, libraries) appear under Installed only.
+AppStream-covered or have a Flatpak or Snap artifact. Native packages with
+no AppStream coverage (kernels, fonts, libraries) do not form catalog
+identities — listing them would require the full installed-package
+enumeration that D-Bus brokers disconnect busy hosts from; installed state
+comes from resolve markers over AppStream-claimed names only.
 
 More detail in `docs/`: milestone plans and acceptance reports
 (M1–M3), `FOCUS_GRAPH.md` (navigation contracts), `M3_REPORT.md`
@@ -147,6 +195,15 @@ More detail in `docs/`: milestone plans and acceptance reports
   live-verification inside a real Plasma Bigscreen session.
 - Featured/ODRS data needs network on first run; offline behavior is
   cache-based with deterministic local fallbacks.
+- Snap and fwupd backends follow the same tested injected-boundary pattern;
+  the Snap Store search path was live-checked against the host store, while
+  installed-snap transaction behavior still depends on host state. Firmware
+  behavior needs hardware with fwupd updates and is not host-verified here.
+- KNewStuff content depends on installed `.knsrc` configs and the configured
+  community providers. The UI intentionally allowlists wallpapers, icons,
+  cursors, and color schemes; other KNewStuff categories are not exposed.
+  Live downloads depend on provider availability and have not been verified
+  against every provider.
 
 ## License
 
