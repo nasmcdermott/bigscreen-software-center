@@ -5,6 +5,8 @@
 
 #include "packageresolver.h"
 
+#include "snapreader.h"
+
 #include <QSet>
 
 namespace Catalog
@@ -17,6 +19,8 @@ ResolverIndex buildResolverIndex(const QVector<ComponentIndexEntry> &entries)
         index.byId.insert(e.id, e);
         for (const QString &pkg : e.packageNames)
             index.packageToIds.insert(pkg, e.id);
+        for (const QString &snap : e.snapNames)
+            index.snapToIds.insert(snap, e.id);
         for (const QString &d : e.desktopIds)
             index.desktopIdToIds.insert(d, e.id);
         for (const QString &b : e.binaries)
@@ -94,7 +98,45 @@ Artifact makeFlatpakArtifact(const InstalledFlatpakRef &ref)
     a.sizeBytes = ref.sizeBytes;
     a.id = QStringLiteral("flatpak:%1:app/%2/%3/%4")
                .arg(ref.remote, ref.name, ref.arch, ref.branch);
+    if (ref.updateCandidate) {
+        Version update;
+        update.version = ref.updateVersion;
+        update.sourceId = ref.remote;
+        update.updateCandidate = true;
+        update.updateKind = UpdateKind::Stable;
+        a.versions.append(update);
+    }
     return a;
+}
+
+Artifact makeSnapArtifact(const InstalledSnapRef &ref)
+{
+    Artifact a;
+    a.kind = ArtifactKind::Snap;
+    a.pkgName = ref.name;
+    a.branch = ref.channel;
+    a.id = QStringLiteral("snap:%1").arg(ref.name);
+    if (ref.updateCandidate) {
+        Version update;
+        update.version = ref.updateVersion;
+        update.sourceId = QStringLiteral("snap-store");
+        update.updateCandidate = true;
+        update.updateKind = UpdateKind::Stable;
+        a.versions.append(update);
+    }
+    return a;
+}
+
+Installation makeSnapInstallation(const InstalledSnapRef &ref, const QString &artifactId)
+{
+    Installation inst;
+    inst.kind = ArtifactKind::Snap;
+    inst.artifactKey = artifactId;
+    inst.scope = Scope::System;
+    inst.installedVersion = ref.version;
+    inst.installedAt = ref.installedAt;
+    inst.sizeBytes = ref.sizeBytes;
+    return inst;
 }
 
 Installation makeFlatpakInstallation(const InstalledFlatpakRef &ref, const QString &artifactId)
@@ -115,7 +157,7 @@ void addInstallation(AppIdentity &ai, const Installation &inst)
 }
 
 // M2 (task 1): copy component metadata into an identity. Only fills EMPTY
-// fields (first writer wins): merged identities (rpm + flatpak sharing one
+// fields (first writer wins): merged identities (PackageKit + Flatpak sharing one
 // component) must not have metadata overwritten by a later tier.
 void applyComponentMeta(AppIdentity &ai, const ComponentIndexEntry &c)
 {
@@ -134,6 +176,8 @@ void applyComponentMeta(AppIdentity &ai, const ComponentIndexEntry &c)
         ai.iconThemeNames = c.iconThemeNames;
     if (ai.iconFilePaths.isEmpty())
         ai.iconFilePaths = c.iconFilePaths;
+    if (ai.screenshots.isEmpty())
+        ai.screenshots = c.screenshots;
 }
 
 // same artifact id (e.g. one flatpak ref installed system- AND user-wide)
@@ -165,6 +209,14 @@ QVector<AppIdentity> resolveCatalog(const ResolverIndex &index,
                                     const QVector<InstalledPackage> &installedPackages,
                                     const QVector<InstalledFlatpakRef> &installedFlatpak,
                                     ResolverStats *stats)
+{
+    return resolveCatalogWithSnaps(index, installedPackages, installedFlatpak, {}, stats);
+}
+
+QVector<AppIdentity> resolveCatalogWithSnaps(
+    const ResolverIndex &index, const QVector<InstalledPackage> &installedPackages,
+    const QVector<InstalledFlatpakRef> &installedFlatpak,
+    const QVector<InstalledSnapRef> &installedSnaps, ResolverStats *stats)
 {
     ResolverStats localStats;
     // identity id -> identity; stable insertion order via ordered keys
@@ -256,8 +308,8 @@ QVector<AppIdentity> resolveCatalog(const ResolverIndex &index,
 
         Artifact fa = makeFlatpakArtifact(ref);
         if (c) {
-            // strong identity; MERGES with rpm artifacts if the same
-            // component claimed an rpm package (acceptance 1)
+            // strong identity; MERGES with PackageKit artifacts if the same
+            // component claims a native package (acceptance 1)
             AppIdentity &ai = identityFor(c->id, IdentityQuality::Strong, c->name);
             if (ai.name.isEmpty())
                 ai.name = c->name;
@@ -278,10 +330,43 @@ QVector<AppIdentity> resolveCatalog(const ResolverIndex &index,
         }
     }
 
+    // ---- installed snaps ----------------------------------------------------
+    for (const InstalledSnapRef &snap : installedSnaps) {
+        Artifact sa = makeSnapArtifact(snap);
+        auto cit = index.snapToIds.constFind(snap.name);
+        const QString snapClaimant = cit != index.snapToIds.constEnd() ? cit.value() : QString();
+        const ComponentIndexEntry *c = snapClaimant.isEmpty()
+            ? nullptr
+            : [&index, &snapClaimant]() {
+                  auto it = index.byId.constFind(snapClaimant);
+                  return it != index.byId.constEnd() ? &it.value() : nullptr;
+              }();
+        if (c) {
+            // strong identity; merges with the component's PackageKit and/or
+            // Flatpak artifacts when the same app offers several sources
+            AppIdentity &ai = identityFor(c->id, IdentityQuality::Strong, c->name);
+            if (ai.name.isEmpty())
+                ai.name = c->name;
+            applyComponentMeta(ai, *c);
+            appendArtifact(ai, sa);
+            addInstallation(ai, makeSnapInstallation(snap, sa.id));
+            claimedComponentIds.insert(c->id);
+            ++localStats.strong;
+        } else {
+            // installed snap with no AppStream coverage: weak identity
+            AppIdentity &ai = identityFor(QStringLiteral("snap:") + snap.name,
+                                          IdentityQuality::Weak, snap.name);
+            ai.appstreamCovered = false;
+            ai.snapIconUrl = snap.iconUrl;
+            appendArtifact(ai, sa);
+            addInstallation(ai, makeSnapInstallation(snap, sa.id));
+            ++localStats.weak;
+        }
+    }
+
     // ---- release candidates from AppStream metadata -----------------------
-    // attach the component's latest release version as a candidate of every
-    // artifact of covered identities; equality with the installed version
-    // means "no update" (hasUpdate() handles comparison)
+    // AppStream versions are display/install metadata only. Update eligibility
+    // must come from the owning package backend, never version-string comparison.
     for (const QString &id : order) {
         AppIdentity &ai = merged[id];
         if (ai.quality == IdentityQuality::Strong) {
@@ -315,6 +400,12 @@ QVector<AppIdentity> resolveCatalog(const ResolverIndex &index,
         for (const QString &pkg : c.packageNames) {
             if (!pkg.isEmpty() && !ai.availablePkgNames.contains(pkg))
                 ai.availablePkgNames.append(pkg);
+        }
+        // snaps: recorded like package names; the assembler creates snap:
+        // artifacts only after the Snap store confirms the snap exists
+        for (const QString &snap : c.snapNames) {
+            if (!snap.isEmpty() && !ai.availableSnapNames.contains(snap))
+                ai.availableSnapNames.append(snap);
         }
         // flatpak: bundle ref + the component's AppStream origin as remote
         for (const QString &ref : c.flatpakBundleRefs) {

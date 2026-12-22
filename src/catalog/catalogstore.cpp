@@ -75,10 +75,12 @@ bool CatalogStore::removeIdentity(const QString &id)
 
 void CatalogStore::swapCatalog(const QVector<AppIdentity> &candidate)
 {
-    // bulk mode only for the FIRST populate (empty -> non-empty): models
-    // skip granular handling and rebuild once on catalogReloaded. Refreshes
-    // on a populated store stay granular (D2 focus anchoring depends on it).
-    m_bulkUpdate = !m_order.isEmpty() ? false : !candidate.isEmpty();
+    // Bulk mode for full-catalog replacements (the first populate, even when
+    // async merges — e.g. Snap search rows landing during startup — left a
+    // few rows in the store): models skip granular handling and rebuild once
+    // on catalogReloaded. Refreshes on a populated store stay granular
+    // (D2 focus anchoring depends on it).
+    m_bulkUpdate = candidate.size() > m_order.size() * 2;
     QSet<QString> candidateIds;
     candidateIds.reserve(candidate.size());
     for (const AppIdentity &ai : candidate)
@@ -104,8 +106,19 @@ void CatalogStore::swapCatalog(const QVector<AppIdentity> &candidate)
 
     m_bulkUpdate = false;
     ++m_revision;
-    Q_EMIT revisionChanged();
+    // Ordering contract: the provider index / model rebuilds react to
+    // catalogReloaded BEFORE revisionChanged rebinds QML's image URLs.
+    // revisionChanged is a direct NOTIFY: the rebinding (and its async image
+    // requests) happens inside the emit, and a failed request is never
+    // re-issued — so the snapshot must already be in place.
     Q_EMIT catalogReloaded();
+    Q_EMIT revisionChanged();
+}
+
+void CatalogStore::bumpRevision()
+{
+    ++m_revision;
+    Q_EMIT revisionChanged();
 }
 
 CatalogStore::Diff CatalogStore::diffUpdate(AppIdentity &into, const AppIdentity &from) const
@@ -121,6 +134,16 @@ CatalogStore::Diff CatalogStore::diffUpdate(AppIdentity &into, const AppIdentity
         into.iconColor = from.iconColor;
         into.categories = from.categories;
         into.appstreamCovered = from.appstreamCovered;
+        into.description = from.description;
+        into.projectLicense = from.projectLicense;
+        into.homepageUrl = from.homepageUrl;
+        into.iconThemeNames = from.iconThemeNames;
+        into.iconFilePaths = from.iconFilePaths;
+        into.ambiguousCandidates = from.ambiguousCandidates;
+        into.availablePkgNames = from.availablePkgNames;
+        into.availableSnapNames = from.availableSnapNames;
+        into.snapIconUrl = from.snapIconUrl;
+        into.screenshots = from.screenshots;
         d.metadata = true;
     }
     if (!artifactsEqual(into, from)) {

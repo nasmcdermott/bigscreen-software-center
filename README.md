@@ -68,25 +68,19 @@ See [Limitations](#alpha-limitations).
 
 ## Install & updates
 
-No manual downloads needed: add my signed package repository once (a safe,
+No manual downloads needed: enable my Copr repository once (a safe,
 one-time step that only registers a download source for this app and its
-updates), and afterwards your normal `dnf upgrade` / `apt upgrade` brings
-new versions automatically.
+updates), and afterwards your normal `dnf upgrade` brings new versions
+automatically.
 
 ```bash
 # Fedora / RHEL (RPM)
-sudo dnf5 config-manager addrepo --from-repofile=https://nasmcdermott.github.io/packages/rpm/nasmcdermott.repo
+sudo dnf copr enable nasmcdermott/bigscreen-software-center
 sudo dnf install bigscreen-software-center
-
-# Debian / Ubuntu (deb)
-curl -fsSL https://nasmcdermott.github.io/packages/apt/KEY.gpg | sudo tee /usr/share/keyrings/nasmcdermott.gpg > /dev/null
-echo "deb [signed-by=/usr/share/keyrings/nasmcdermott.gpg] https://nasmcdermott.github.io/packages/apt stable main" | sudo tee /etc/apt/sources.list.d/nasmcdermott.list
-sudo apt update && sudo apt install bigscreen-software-center
 ```
 
-Built from this repository by the
-[nasmcdermott/packages](https://github.com/nasmcdermott/packages) release
-pipeline.
+RPMs are built automatically from this repository's tagged releases by
+[Fedora Copr](https://copr.fedorainfracloud.org/coprs/nasmcdermott/).
 
 ## Build
 

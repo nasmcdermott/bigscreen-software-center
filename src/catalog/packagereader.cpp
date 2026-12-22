@@ -2,7 +2,7 @@
     SPDX-FileCopyrightText: 2026 Plasma Bigscreen Software Center contributors
     SPDX-License-Identifier: GPL-3.0-or-later
 
-    Read-only package/flatpak state enumeration — see packagereader.h for
+    Package and Flatpak state enumeration — see packagereader.h for
     the D3 API boundary this code is bound to.
 
     QT_NO_SIGNALS_SLOTS_KEYWORDS must be defined before any Qt include:
@@ -18,9 +18,8 @@
 
 #include <flatpak.h>
 
+#include <QHash>
 #include <sys/stat.h>
-
-#include <QFile>
 
 namespace Catalog
 {
@@ -36,13 +35,13 @@ void gerrorToQString(GError *e, QString *err)
 }
 } // namespace
 
-bool flatpakInstalledRefs(QVector<InstalledFlatpakRef> *out, QString *error)
+bool flatpakInstalledRefs(QVector<InstalledFlatpakRef> *out, QString *error,
+                          QString *updateError)
 {
     Q_ASSERT(out);
     out->clear();
 
-    // Local enumeration only: list_installed_refs reads deployed refs from
-    // the installation directories. It never refreshes or downloads (D3).
+    // Enumerate deployed refs and ask libflatpak to plan its update set.
     const auto collect = [&](FlatpakInstallation *installation, Scope scope,
                              QString *err) -> bool {
         GError *e = nullptr;
@@ -50,6 +49,25 @@ bool flatpakInstalledRefs(QVector<InstalledFlatpakRef> *out, QString *error)
         if (!refs) {
             gerrorToQString(e, err);
             return false;
+        }
+        QHash<QString, QString> updateVersions;
+        GPtrArray *updates = flatpak_installation_list_installed_refs_for_update(
+            installation, nullptr, &e);
+        if (!updates) {
+            gerrorToQString(e, updateError ? updateError : err);
+        } else {
+            for (uint i = 0; i < updates->len; ++i) {
+                auto *update = static_cast<FlatpakInstalledRef *>(g_ptr_array_index(updates, i));
+                const QString key = QStringLiteral("%1/%2/%3/%4")
+                    .arg(flatpak_ref_get_kind(FLATPAK_REF(update)) == FLATPAK_REF_KIND_APP
+                             ? QStringLiteral("app") : QStringLiteral("runtime"),
+                         QString::fromUtf8(flatpak_ref_get_name(FLATPAK_REF(update))),
+                         QString::fromUtf8(flatpak_ref_get_arch(FLATPAK_REF(update))),
+                         QString::fromUtf8(flatpak_ref_get_branch(FLATPAK_REF(update))));
+                const gchar *candidateVersion = flatpak_installed_ref_get_appdata_version(update);
+                updateVersions.insert(key, candidateVersion ? QString::fromUtf8(candidateVersion) : QString());
+            }
+            g_ptr_array_unref(updates);
         }
         for (uint i = 0; i < refs->len; ++i) {
             auto *ref = static_cast<FlatpakInstalledRef *>(g_ptr_array_index(refs, i));
@@ -64,6 +82,10 @@ bool flatpakInstalledRefs(QVector<InstalledFlatpakRef> *out, QString *error)
             const gchar *ver = flatpak_installed_ref_get_appdata_version(ref);
             if (ver)
                 r.version = QString::fromUtf8(ver);
+            const QString updateKey = QStringLiteral("%1/%2/%3/%4")
+                .arg(r.kindLabel, r.name, r.arch, r.branch);
+            r.updateCandidate = updateVersions.contains(updateKey);
+            r.updateVersion = updateVersions.value(updateKey);
             const gchar *origin = flatpak_installed_ref_get_origin(ref);
             r.remote = origin ? QString::fromUtf8(origin) : QString();
             r.scope = scope;
@@ -101,7 +123,7 @@ bool flatpakRemotes(QVector<FlatpakRemoteState> *out, QString *error)
 
     // Local configuration read only (list_remotes); the appstream timestamp
     // is a stat() of the locally cached appstream file — no refresh (D3).
-    const auto collect = [&](FlatpakInstallation *installation, QString *err) -> bool {
+    const auto collect = [&](FlatpakInstallation *installation, Scope scope, QString *err) -> bool {
         GError *e = nullptr;
         GPtrArray *remotes = flatpak_installation_list_remotes(installation, nullptr, &e);
         if (!remotes) {
@@ -113,21 +135,10 @@ bool flatpakRemotes(QVector<FlatpakRemoteState> *out, QString *error)
             FlatpakRemoteState state;
             state.id = QString::fromUtf8(flatpak_remote_get_name(remote));
             state.disabled = flatpak_remote_get_disabled(remote) != FALSE;
+            state.scope = scope;
             const gchar *url = flatpak_remote_get_url(remote);
             if (url)
                 state.url = QString::fromUtf8(url);
-            // appstream cache freshness: read the LOCAL timestamp file via
-            // the GFile path — a stat/read of local state, never a refresh
-            if (auto *tsFile = flatpak_remote_get_appstream_timestamp(remote, QStringLiteral("x86_64").toUtf8().constData())) {
-                if (gchar *path = g_file_get_path(tsFile)) {
-                    QFile f(QString::fromUtf8(path));
-                    if (f.open(QIODevice::ReadOnly)) {
-                        state.appstreamTimestamp = f.readAll().trimmed().toLongLong();
-                    }
-                    g_free(path);
-                }
-                g_object_unref(tsFile);
- }
             out->append(state);
         }
         g_ptr_array_unref(remotes);
@@ -136,87 +147,47 @@ bool flatpakRemotes(QVector<FlatpakRemoteState> *out, QString *error)
 
     bool ok = true;
     if (auto *sys = flatpak_installation_new_system(nullptr, nullptr)) {
-        ok = collect(sys, error) && ok;
+        ok = collect(sys, Scope::System, error) && ok;
         g_object_unref(sys);
     }
     if (auto *user = flatpak_installation_new_user(nullptr, nullptr)) {
-        ok = collect(user, error) && ok;
+        ok = collect(user, Scope::User, error) && ok;
         g_object_unref(user);
     }
     return ok;
 }
 
-bool flatpakSetRemoteEnabled(const QString &remoteId, bool enabled, QString *error, bool allowSystem)
+bool flatpakSetRemoteEnabled(const QString &remoteId, bool enabled, QString *error, Scope scope)
 {
-    // USER installation first: the write stays inside the user's flatpak
-    // repository configuration — no privileges, no polkit, no transaction
-    // and no network access is involved. System remotes fall back to the
-    // system installation, whose flatpak system helper gates the change
-    // through polkit (the session's auth agent prompts on screen).
     const QByteArray id = remoteId.toUtf8();
-    QString lastError;
-    bool foundInUser = false;
+    FlatpakInstallation *installation = scope == Scope::User
+        ? flatpak_installation_new_user(nullptr, nullptr)
+        : flatpak_installation_new_system(nullptr, nullptr);
+    if (!installation) {
+        if (error)
+            *error = QStringLiteral("Flatpak %1 installation is unavailable")
+                         .arg(scope == Scope::User ? QStringLiteral("user")
+                                                   : QStringLiteral("system"));
+        return false;
+    }
 
-    const auto tryInstallation = [&](FlatpakInstallation *installation, bool isUser) -> int {
-        // 0 = ok, -1 = remote not found (try next), -2 = hard failure
-        GError *e = nullptr;
-        auto *remote = flatpak_installation_get_remote_by_name(
-            installation, id.constData(), nullptr, &e);
-        if (!remote) {
-            if (e && e->code == FLATPAK_ERROR_NOT_INSTALLED) {
-                g_error_free(e);
-                if (isUser) foundInUser = false;
-                return -1;
-            }
-            gerrorToQString(e, &lastError);
-            if (e) g_error_free(e);
-            return -2;
-        }
-        if (isUser) foundInUser = true;
-        flatpak_remote_set_disabled(remote, enabled ? FALSE : TRUE);
-        const gboolean ok = flatpak_installation_modify_remote(installation, remote, nullptr, &e);
-        if (!ok) {
-            gerrorToQString(e, &lastError);
-            if (e) g_error_free(e);
-            g_object_unref(remote);
-            return -2;
-        }
-        g_object_unref(remote);
-        return 0;
-    };
-
-    if (auto *user = flatpak_installation_new_user(nullptr, nullptr)) {
-        const int r = tryInstallation(user, true);
-        g_object_unref(user);
-        if (r == 0) {
-            return true;
-        }
-        if (r == -2) {
-            if (error) *error = lastError;
-            return false;
-        }
+    GError *e = nullptr;
+    FlatpakRemote *remote = flatpak_installation_get_remote_by_name(
+        installation, id.constData(), nullptr, &e);
+    if (!remote) {
+        gerrorToQString(e, error);
+        g_object_unref(installation);
+        return false;
     }
-    if (allowSystem) {
-        if (auto *sys = flatpak_installation_new_system(nullptr, nullptr)) {
-            const int r = tryInstallation(sys, false);
-            g_object_unref(sys);
-            if (r == 0) {
-                return true;
-            }
-            if (error) *error = lastError;
-            return false;
-        }
-    }
-    if (error) {
-        if (!lastError.isEmpty()) {
-            *error = lastError;
-        } else if (!foundInUser) {
-            *error = QStringLiteral("Remote %1 is not in the user installation").arg(remoteId);
-        } else {
-            *error = QStringLiteral("Flatpak installations unavailable");
-        }
-    }
-    return false;
+    flatpak_remote_set_disabled(remote, enabled ? FALSE : TRUE);
+    const gboolean ok = flatpak_installation_modify_remote(installation, remote, nullptr, &e);
+    if (!ok)
+        gerrorToQString(e, error);
+    else if (e)
+        g_error_free(e);
+    g_object_unref(remote);
+    g_object_unref(installation);
+    return ok;
 }
 
 } // namespace Catalog

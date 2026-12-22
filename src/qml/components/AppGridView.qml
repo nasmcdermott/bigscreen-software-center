@@ -121,6 +121,14 @@ GridView {
             page.upPastList();
             return;
         }
+        if (dy === 1 && idx === count - 1) {
+            // last card, moving down: let the page chain into its next
+            // section (optional hook; absent pages keep the clamp)
+            if (page.downPastList) {
+                page.downPastList();
+            }
+            return;
+        }
         const target = Math.max(0, Math.min(count - 1, idx + dy * cellsPerRow + dx));
         focusIndex(target);
     }

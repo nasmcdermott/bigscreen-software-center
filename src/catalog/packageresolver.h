@@ -7,6 +7,7 @@
 
 #include "packagereader.h"
 #include "catalogtypes.h"
+#include "snapreader.h"
 
 #include <QHash>
 #include <QMultiHash>
@@ -50,6 +51,7 @@ struct ComponentIndexEntry {
     QString latestReleaseVersion;
     QString origin;             // AppStream origin (flatpak remote id, e.g. "flathub")
     QStringList flatpakBundleRefs; // <bundle type="flatpak"> refs (app/<name>/<arch>/<branch>)
+    QStringList snapNames;         // <bundle type="snap"> names
 
     // M2 (task 1): identity metadata, all extracted from LOCAL pool state
     QString description;        // AppStream markup text
@@ -57,6 +59,7 @@ struct ComponentIndexEntry {
     QString homepageUrl;
     QStringList iconThemeNames; // stock/theme icon names (QIcon lookup)
     QStringList iconFilePaths;  // local/cached icon files (direct load)
+    QVector<ScreenshotEntry> screenshots; // remote media (detail page)
 };
 
 struct ResolverIndex {
@@ -64,6 +67,7 @@ struct ResolverIndex {
     QMultiHash<QString, QString> packageToIds; // pkg name -> component ids
     QMultiHash<QString, QString> desktopIdToIds;
     QMultiHash<QString, QString> binaryToIds;
+    QMultiHash<QString, QString> snapToIds;    // snap name -> component ids
 };
 
 ResolverIndex buildResolverIndex(const QVector<ComponentIndexEntry> &entries);
@@ -79,5 +83,15 @@ QVector<AppIdentity> resolveCatalog(const ResolverIndex &index,
                                     const QVector<InstalledPackage> &installedPackages,
                                     const QVector<InstalledFlatpakRef> &installedFlatpak,
                                     ResolverStats *stats = nullptr);
+
+// Same matrix, adding installed snaps as a third artifact source. A snap
+// claimed by a component (AppStream <bundle type="snap">) joins that
+// component's strong identity (merging with PackageKit/Flatpak artifacts);
+// otherwise it forms a weak "snap:<name>" identity.
+QVector<AppIdentity> resolveCatalogWithSnaps(const ResolverIndex &index,
+                                             const QVector<InstalledPackage> &installedPackages,
+                                             const QVector<InstalledFlatpakRef> &installedFlatpak,
+                                             const QVector<InstalledSnapRef> &installedSnaps,
+                                             ResolverStats *stats = nullptr);
 
 } // namespace Catalog

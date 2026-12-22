@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /*
-    NavigationRail — left navigation for the five M0 sections.
+    NavigationRail — left navigation across the software-center sections.
 
     Focus behavior (intentional):
       Up/Down   move between rail items (clamped, no wrap: the graph stays
@@ -23,18 +23,34 @@ FocusScope {
     id: root
     objectName: "rail"
 
-    width: Kirigami.Units.gridUnit * 22
+    width: Kirigami.Units.gridUnit * 13.75
 
     property var model: []
     property int currentIndex: 0
     readonly property real itemHeight: Kirigami.Units.gridUnit * 6
+    readonly property real itemSpacing: Kirigami.Units.smallSpacing * 2
+    readonly property real verticalPadding: Kirigami.Units.gridUnit * 2
+
+    function ensureVisible(index) {
+        const itemTop = verticalPadding + index * (itemHeight + itemSpacing);
+        const itemBottom = itemTop + itemHeight;
+        if (itemTop < railViewport.contentY) {
+            railViewport.contentY = itemTop;
+        } else if (itemBottom > railViewport.contentY + railViewport.height) {
+            railViewport.contentY = itemBottom - railViewport.height;
+        }
+    }
 
     signal sectionActivated(int index)
     signal requestPageFocus()
     signal quitRequested()
 
     function focusCurrent() {
-        columnRepeater.itemAt(currentIndex).forceActiveFocus();
+        const item = columnRepeater.itemAt(currentIndex);
+        if (item) {
+            ensureVisible(currentIndex);
+            item.forceActiveFocus();
+        }
     }
 
     function isRailItem(item) {
@@ -63,20 +79,32 @@ FocusScope {
         }
     }
 
-    Column {
-        id: columnRepeaterHost
+    Flickable {
+        id: railViewport
+        anchors.fill: parent
+        objectName: "rail.viewport"
+        clip: true
+        interactive: false
+        boundsBehavior: Flickable.StopAtBounds
+        contentWidth: width
+        contentHeight: root.verticalPadding * 2
+                       + root.model.length * root.itemHeight
+                       + Math.max(0, root.model.length - 1) * root.itemSpacing
 
-        property int pressed: -1
+        Column {
+            id: columnRepeaterHost
 
-        anchors {
-            top: parent.top
-            left: parent.left
-            right: parent.right
-            topMargin: Kirigami.Units.gridUnit * 2
-        }
-        spacing: Kirigami.Units.smallSpacing * 2
+            property int pressed: -1
 
-        Repeater {
+            anchors {
+                top: parent.top
+                left: parent.left
+                right: parent.right
+                topMargin: root.verticalPadding
+            }
+            spacing: root.itemSpacing
+
+            Repeater {
             id: columnRepeater
 
             model: root.model
@@ -91,14 +119,21 @@ FocusScope {
                 width: root.width
                 height: root.itemHeight
 
+                onActiveFocusChanged: {
+                    if (activeFocus)
+                        root.ensureVisible(index);
+                }
+
                 Keys.onDownPressed: (event) => {
                     if (index + 1 < root.model.length) {
+                        root.ensureVisible(index + 1);
                         columnRepeater.itemAt(index + 1).forceActiveFocus();
                     }
                     event.accepted = true;
                 }
                 Keys.onUpPressed: (event) => {
                     if (index - 1 >= 0) {
+                        root.ensureVisible(index - 1);
                         columnRepeater.itemAt(index - 1).forceActiveFocus();
                     }
                     event.accepted = true;
@@ -156,6 +191,7 @@ FocusScope {
 
                 TapHandler {
                     onTapped: {
+                        root.ensureVisible(railDelegate.index);
                         root.currentIndex = railDelegate.index;
                         root.sectionActivated(railDelegate.index);
                     }
@@ -163,4 +199,5 @@ FocusScope {
             }
         }
     }
+}
 }

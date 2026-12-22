@@ -110,7 +110,7 @@ void TransactionStore::attach(PkClient *client)
         m_idsByName.clear();
         for (const QVariant &idVar : packageIds) {
             const QString id = idVar.toString();
-            const QString name = rpmNameFromId(id);
+            const QString name = packageNameFromId(id);
             if (name.isEmpty()) {
                 continue;
             }
@@ -144,7 +144,55 @@ void TransactionStore::attachFlatpak(FlatpakBridge *bridge)
             updates.size(), m_checking ? 1 : 0);
         if (m_checking) {
             m_flatpakUpdates = updates;
+            if (m_snap)
+                m_snap->listUpdates(); // next backend in the check chain
+            else
+                finishCheck();
+        }
+    });
+}
+
+void TransactionStore::attachSnap(SnapBridge *bridge)
+{
+    Q_ASSERT(!m_snap && bridge);
+    m_snap = bridge;
+
+    connect(bridge, &SnapBridge::updatesResolved, this, [this](const QVariantList &updates) {
+        qWarning("SCSNAP store snapUpdatesResolved count=%d checking=%d",
+            updates.size(), m_checking ? 1 : 0);
+        if (m_checking) {
+            m_snapUpdates = updates;
+            if (m_fwupd)
+                m_fwupd->listUpdates(); // last backend in the check chain
+            else
+                finishCheck();
+        }
+    });
+    connect(bridge, &SnapBridge::errorOccurred, this, [this](const QString &message) {
+        if (m_lastError != message) {
+            m_lastError = message;
+            Q_EMIT lastErrorChanged();
+        }
+    });
+}
+
+void TransactionStore::attachFwupd(FwupdBridge *bridge)
+{
+    Q_ASSERT(!m_fwupd && bridge);
+    m_fwupd = bridge;
+
+    connect(bridge, &FwupdBridge::updatesResolved, this, [this](const QVariantList &updates) {
+        qWarning("SCFWUP store fwupdUpdatesResolved count=%d checking=%d",
+            updates.size(), m_checking ? 1 : 0);
+        if (m_checking) {
+            m_fwupdUpdates = updates;
             finishCheck();
+        }
+    });
+    connect(bridge, &FwupdBridge::errorOccurred, this, [this](const QString &message) {
+        if (m_lastError != message) {
+            m_lastError = message;
+            Q_EMIT lastErrorChanged();
         }
     });
 }
@@ -161,6 +209,12 @@ void TransactionStore::finishCheck()
         const QString ref = uVar.toMap().value(QStringLiteral("ref")).toString();
         if (!ref.isEmpty()) {
             m_selectedKeys.insert(ref, true);
+        }
+    }
+    for (const QVariant &uVar : std::as_const(m_snapUpdates)) {
+        const QString name = uVar.toMap().value(QStringLiteral("name")).toString();
+        if (!name.isEmpty()) {
+            m_selectedKeys.insert(QStringLiteral("snap:") + name, true);
         }
     }
     m_selectionInitialized = !m_selectedKeys.isEmpty();
@@ -187,6 +241,16 @@ QVariantMap TransactionStore::rowStates() const
 QVariantList TransactionStore::flatpakUpdates() const
 {
     return m_flatpakUpdates;
+}
+
+QVariantList TransactionStore::snapUpdates() const
+{
+    return m_snapUpdates;
+}
+
+QVariantList TransactionStore::fwupdUpdates() const
+{
+    return m_fwupdUpdates;
 }
 
 QVariantMap TransactionStore::selectedKeys() const
@@ -219,7 +283,7 @@ void TransactionStore::toggleSelected(const QString &key)
 
 bool TransactionStore::busy() const
 {
-    return m_flatpakBusy || (m_client && m_client->busy());
+    return m_flatpakBusy || m_snapBusy || (m_client && m_client->busy());
 }
 
 int TransactionStore::progress() const
@@ -247,36 +311,36 @@ bool TransactionStore::offlineUpdatesEnabled() const
     return m_client && m_client->offlineUpdatesEnabled();
 }
 
-QString TransactionStore::rpmNameFromId(const QString &packageId)
+QString TransactionStore::packageNameFromId(const QString &packageId)
 {
-    // "name;version;arch;repo"
+    // "name;version;arch;data" — field semantics are backend-defined.
     const int semi = packageId.indexOf(u';');
     return semi > 0 ? packageId.left(semi) : QString();
 }
 
-void TransactionStore::storeRowState(const QString &rpmName, const QString &state, int progress)
+void TransactionStore::storeRowState(const QString &packageName, const QString &state, int progress)
 {
     QVariantMap s;
     s.insert(QStringLiteral("state"), state);
     s.insert(QStringLiteral("progress"), progress);
-    m_rowStates.insert(rpmName, s);
+    m_rowStates.insert(packageName, s);
 }
 
-void TransactionStore::setRowState(const QString &rpmName, const QString &state, int progress)
+void TransactionStore::setRowState(const QString &packageName, const QString &state, int progress)
 {
     QVariantMap s;
     s.insert(QStringLiteral("state"), state);
     s.insert(QStringLiteral("progress"), progress);
-    if (m_rowStates.value(rpmName) == s) {
+    if (m_rowStates.value(packageName) == s) {
         return;
     }
-    m_rowStates.insert(rpmName, s);
+    m_rowStates.insert(packageName, s);
     Q_EMIT rowStatesChanged();
 }
 
 void TransactionStore::checkUpdates()
 {
-    if (!m_client || m_client->busy() || m_checking || m_flatpakBusy) {
+    if (!m_client || m_client->busy() || m_checking || m_flatpakBusy || m_snapBusy) {
         return;
     }
     m_checking = true;
@@ -318,7 +382,7 @@ void TransactionStore::checkUpdates()
 
 void TransactionStore::updateAll()
 {
-    if (!m_client || m_client->busy() || m_flatpakBusy) {
+    if (!m_client || m_client->busy() || m_flatpakBusy || m_snapBusy) {
         return;
     }
     QStringList ids;
@@ -351,7 +415,18 @@ void TransactionStore::updateAll()
         m_pendingFlatpak.append(u);
         setRowState(ref, QStringLiteral("queued"), 0);
     }
-    if (ids.isEmpty() && m_pendingFlatpak.isEmpty()) {
+    // Snap rows queue with "snap:<name>" as the key
+    m_pendingSnap.clear();
+    for (const QVariant &uVar : std::as_const(m_snapUpdates)) {
+        const QVariantMap u = uVar.toMap();
+        const QString name = u.value(QStringLiteral("name")).toString();
+        const QString key = QStringLiteral("snap:") + name;
+        if (name.isEmpty() || (selectionActive && !m_selectedKeys.contains(key)))
+            continue;
+        m_pendingSnap.append(u);
+        setRowState(key, QStringLiteral("queued"), 0);
+    }
+    if (ids.isEmpty() && m_pendingFlatpak.isEmpty() && m_pendingSnap.isEmpty()) {
         // Update rows may be on screen from a stale catalog while the real
         // update set is unresolved — resolve first, apply when it lands
         // (finishCheck → auto-apply). One round-trip, intent preserved.
@@ -360,7 +435,7 @@ void TransactionStore::updateAll()
         return;
     }
     if (ids.isEmpty()) {
-        // no rpm updates — go straight to the flatpak chain
+        // no native updates — go straight to the Flatpak chain
         startFlatpakChain();
         return;
     }
@@ -394,6 +469,10 @@ void TransactionStore::updateAll()
             startFlatpakChain();
             return;
         }
+        if (!m_pendingSnap.isEmpty()) {
+            startSnapChain();
+            return;
+        }
         if (!m_client->offlineUpdatesEnabled()) {
             finishUpdateChain();
         }
@@ -422,7 +501,7 @@ void TransactionStore::updateFlatpakRef(const QString &ref)
 void TransactionStore::startFlatpakChain()
 {
     if (m_pendingFlatpak.isEmpty()) {
-        finishUpdateChain();
+        startSnapChain();
         return;
     }
     if (!m_flatpak) {
@@ -460,6 +539,8 @@ void TransactionStore::startFlatpakChain()
             // next ref, one transaction at a time
             if (!m_pendingFlatpak.isEmpty())
                 startFlatpakChain();
+            else if (!m_pendingSnap.isEmpty())
+                startSnapChain();
             else
                 finishUpdateChain();
         });
@@ -469,6 +550,166 @@ void TransactionStore::startFlatpakChain()
                        .arg(next.value(QStringLiteral("name")).toString());
     Q_EMIT statusTextChanged();
     m_flatpak->updateRef(ref);
+}
+
+// Snaps refresh one at a time, mirroring the flatpak chain (Discover's
+// SnapBackend serialises snapd changes the same way).
+void TransactionStore::startSnapChain()
+{
+    if (m_pendingSnap.isEmpty()) {
+        finishUpdateChain();
+        return;
+    }
+    if (!m_snap) {
+        // no bridge (tests): treat as done
+        m_pendingSnap.clear();
+        finishUpdateChain();
+        return;
+    }
+    m_snapBusy = true;
+    Q_EMIT busyChanged(true);
+    m_progress = 101; // indeterminate bar (snapd progress arrives per-change)
+    Q_EMIT progressChanged(m_progress);
+    if (m_snapOpConn) {
+        disconnect(m_snapOpConn);
+        m_snapOpConn = {};
+    }
+    m_snapOpConn = connect(m_snap, &SnapBridge::opFinished, this,
+        [this](SnapBridge::Op op, const QString &name, bool ok, const QString &message) {
+            if (op != SnapBridge::Op::Refresh)
+                return; // not ours (detail-page install/remove etc.)
+            disconnect(m_snapOpConn);
+            m_snapOpConn = {};
+            m_snapBusy = false;
+            Q_EMIT busyChanged(false);
+            const QString key = QStringLiteral("snap:") + name;
+            if (!ok) {
+                storeRowState(key, QStringLiteral("failed"), 0);
+                if (!message.isEmpty() && message != m_lastError) {
+                    m_lastError = message;
+                    Q_EMIT lastErrorChanged();
+                }
+            } else {
+                storeRowState(key, QStringLiteral("done"), 100);
+            }
+            Q_EMIT rowStatesChanged();
+            // next snap, one change at a time
+            if (!m_pendingSnap.isEmpty())
+                startSnapChain();
+            else
+                finishUpdateChain();
+        });
+    const QVariantMap next = m_pendingSnap.takeFirst().toMap();
+    const QString name = next.value(QStringLiteral("name")).toString();
+    m_statusText = QStringLiteral("Updating %1…").arg(name);
+    Q_EMIT statusTextChanged();
+    m_snap->refreshSnap(name);
+}
+
+void TransactionStore::updateSnap(const QString &name)
+{
+    if (!m_snap || m_snapBusy || m_flatpakBusy || (m_client && m_client->busy()))
+        return;
+    for (const QVariant &uVar : std::as_const(m_snapUpdates)) {
+        if (uVar.toMap().value(QStringLiteral("name")).toString() == name) {
+            m_pendingSnap.clear();
+            m_pendingSnap.append(uVar);
+            setRowState(QStringLiteral("snap:") + name, QStringLiteral("queued"), 0);
+            startSnapChain();
+            return;
+        }
+    }
+}
+
+// Snap install/remove from the detail page: one change, then the host
+// rebuilds the catalog (updatesApplied), same contract as flatpak single ops.
+void TransactionStore::installSnap(const QString &name)
+{
+    if (!m_snap || m_snapBusy || m_flatpakBusy || (m_client && m_client->busy()))
+        return;
+    m_statusText = QStringLiteral("Installing %1…").arg(name);
+    Q_EMIT statusTextChanged();
+    if (m_snapOpConn) {
+        disconnect(m_snapOpConn);
+        m_snapOpConn = {};
+    }
+    m_snapOpConn = connect(m_snap, &SnapBridge::opFinished, this,
+        [this](SnapBridge::Op op, const QString &snapName, bool ok) {
+            Q_UNUSED(snapName);
+            if (op != SnapBridge::Op::Install)
+                return;
+            disconnect(m_snapOpConn);
+            m_snapOpConn = {};
+            m_statusText.clear();
+            Q_EMIT statusTextChanged();
+            if (ok)
+                Q_EMIT updatesApplied();
+            Q_EMIT transactionFinished(ok);
+        });
+    m_snap->installSnap(name);
+}
+
+void TransactionStore::removeSnap(const QString &name)
+{
+    if (!m_snap || m_snapBusy || m_flatpakBusy || (m_client && m_client->busy()))
+        return;
+    m_statusText = QStringLiteral("Removing %1…").arg(name);
+    Q_EMIT statusTextChanged();
+    if (m_snapOpConn) {
+        disconnect(m_snapOpConn);
+        m_snapOpConn = {};
+    }
+    m_snapOpConn = connect(m_snap, &SnapBridge::opFinished, this,
+        [this](SnapBridge::Op op, const QString &snapName, bool ok) {
+            Q_UNUSED(snapName);
+            if (op != SnapBridge::Op::Remove)
+                return;
+            disconnect(m_snapOpConn);
+            m_snapOpConn = {};
+            m_statusText.clear();
+            Q_EMIT statusTextChanged();
+            if (ok)
+                Q_EMIT updatesApplied();
+            Q_EMIT transactionFinished(ok);
+        });
+    m_snap->removeSnap(name);
+}
+
+// Firmware applies per device, outside the app update chain: fwupd may
+// reboot the system on completion, so the user must always see it coming.
+void TransactionStore::applyFirmware(const QString &deviceId)
+{
+    if (!m_fwupd || m_fwupdUpdates.isEmpty() || (m_client && m_client->busy()))
+        return;
+    m_statusText = QStringLiteral("Applying firmware update…");
+    Q_EMIT statusTextChanged();
+    if (m_fwupdOpConn) {
+        disconnect(m_fwupdOpConn);
+        m_fwupdOpConn = {};
+    }
+    setRowState(deviceId, QStringLiteral("running"), 101);
+    Q_EMIT rowStatesChanged();
+    m_fwupdOpConn = connect(m_fwupd, &FwupdBridge::opFinished, this,
+        [this](const QString &id, bool ok, const QString &message) {
+            disconnect(m_fwupdOpConn);
+            m_fwupdOpConn = {};
+            m_statusText.clear();
+            Q_EMIT statusTextChanged();
+            if (ok)
+                storeRowState(id, QStringLiteral("done"), 100);
+            else {
+                storeRowState(id, QStringLiteral("failed"), 0);
+                if (!message.isEmpty() && message != m_lastError) {
+                    m_lastError = message;
+                    Q_EMIT lastErrorChanged();
+                }
+            }
+            Q_EMIT rowStatesChanged();
+            if (ok)
+                Q_EMIT updatesApplied();
+            Q_EMIT transactionFinished(ok);
+        });
+    m_fwupd->installUpdate(deviceId);
 }
 
 void TransactionStore::finishUpdateChain()
@@ -484,7 +725,7 @@ void TransactionStore::finishUpdateChain()
         Q_EMIT selectionChanged();
         Q_EMIT availableUpdatesChanged();
         // Online path: the installed set changed NOW — tell the host to
-        // rebuild the catalog from the fresh rpmdb + flatpak data (Discover
+        // rebuild the catalog from fresh PackageKit + Flatpak state (Discover
         // invalidates its backend after transactions).
         Q_EMIT updatesApplied();
     }
@@ -492,9 +733,9 @@ void TransactionStore::finishUpdateChain()
     Q_EMIT statusTextChanged();
 }
 
-QString TransactionStore::packageIdForName(const QString &rpmName) const
+QString TransactionStore::packageIdForName(const QString &packageName) const
 {
-    return m_idsByName.value(rpmName).toString();
+    return m_idsByName.value(packageName).toString();
 }
 
 /*
@@ -506,7 +747,7 @@ QString TransactionStore::packageIdForName(const QString &rpmName) const
 void TransactionStore::runPkTransaction(const QStringList &packageIds, const QString &statusText,
     void (PkClient::*start)(const QStringList &))
 {
-    if (!m_client || m_client->busy() || m_flatpakBusy || packageIds.isEmpty()) {
+    if (!m_client || m_client->busy() || m_flatpakBusy || m_snapBusy || packageIds.isEmpty()) {
         return;
     }
     m_statusText = statusText;
@@ -535,20 +776,18 @@ void TransactionStore::installPackages(const QStringList &packageIds)
 
 void TransactionStore::removePackages(const QStringList &packageIds)
 {
-    // resolve-then-remove (Discover parity): the dnf5 backend rejects
-    // NEVRA ids with an empty repo field ("No packages found" — verified:
-    // pkcon remove "pkg;ver;arch;" fails while the resolved id works).
-    // PackageKit's own resolve supplies the canonical ids.
+    // Resolve by package name first; let PackageKit choose canonical
+    // installed package IDs for the host backend.
     QStringList names;
     for (const QString &id : packageIds) {
-        const QString name = rpmNameFromId(id);
+        const QString name = packageNameFromId(id);
         if (!name.isEmpty() && !names.contains(name))
             names.append(name);
     }
     if (names.isEmpty()) {
         return;
     }
-    if (!m_client || m_client->busy() || m_flatpakBusy) {
+    if (!m_client || m_client->busy() || m_flatpakBusy || m_snapBusy) {
         return;
     }
     m_statusText = QStringLiteral("Removing");
@@ -595,7 +834,7 @@ void TransactionStore::updatePackages(const QStringList &packageIds)
  */
 void TransactionStore::runFlatpakSingleOp(FlatpakBridge::Op op, const QString &ref)
 {
-    if (!m_flatpak || m_flatpakBusy || (m_client && m_client->busy()) || ref.isEmpty()) {
+    if (!m_flatpak || m_flatpakBusy || m_snapBusy || (m_client && m_client->busy()) || ref.isEmpty()) {
         return;
     }
     m_flatpakBusy = true;

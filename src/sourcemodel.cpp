@@ -1,225 +1,180 @@
 /*
     SPDX-FileCopyrightText: 2026 Plasma Bigscreen Software Center contributors
     SPDX-License-Identifier: GPL-3.0-or-later
-
-    Source (repository / remote) model — read-only in M0.
-
-    Rows are `Source` entities per Phase 0.1: identity + availability state.
-    No repository modification is performed anywhere.
 */
+
+#ifndef QT_NO_SIGNALS_SLOTS_KEYWORDS
+#define QT_NO_SIGNALS_SLOTS_KEYWORDS
+#endif
 
 #include "sourcemodel.h"
 
 #include "catalog/packagereader.h"
-#include "catalog/rpmmcachereader.h"
 
 #include <QtConcurrent/QtConcurrentRun>
-#include <QDir>
-#include <QProcess>
-#include <QRegularExpression>
-#include <QSettings>
+#include <QTimer>
+
+#include <PackageKit/Daemon>
+#include <PackageKit/Transaction>
+
 #include <algorithm>
 
-namespace {
-
-// Root helper installed once (data/polkit/install-priv-helper.sh). When it
-// is present, privileged operations go through its single polkit action
-// (auth_admin_keep: one password, then a short no-prompt window). When it
-// is absent we fall back to direct paths that prompt every time.
-QString privHelperPath()
+namespace
 {
-    return QStringLiteral("/usr/libexec/softwarecenter-priv");
-}
-
-// lastRefresh is a human display string (never a machine timestamp in this
-// model); parse what we can — anything unsortable yields 0 and the row
-// keeps its relative position via the stable sort
-qint64 parseRefreshSeconds(const QString &text)
+QStringList joinedErrors(const QString &nativeError, const QString &flatpakError)
 {
-    QDateTime dt = QDateTime::fromString(text, Qt::ISODate);
-    if (!dt.isValid())
-        dt = QDateTime::fromString(text, Qt::TextDate);
-    return dt.isValid() ? dt.toSecsSinceEpoch() : 0;
+    QStringList errors;
+    if (!nativeError.isEmpty())
+        errors.append(nativeError);
+    if (!flatpakError.isEmpty())
+        errors.append(flatpakError);
+    return errors;
 }
-
-bool privHelperInstalled()
-{
-    return QFileInfo::exists(privHelperPath());
-}
-
-// pkexec the helper (or the fallback program) with the given arguments.
-SourceModel::ToggleResult runPrivileged(const QStringList &args)
-{
-    QProcess proc;
-    proc.setProgram(QStringLiteral("pkexec"));
-    proc.setArguments(args);
-    proc.start();
-    if (!proc.waitForStarted(10000)) {
-        return {false, QStringLiteral("Could not start pkexec: %1").arg(proc.errorString())};
-    }
-    // polkit may wait for the user to type a password on screen
-    if (!proc.waitForFinished(180000)) {
-        proc.kill();
-        return {false, QStringLiteral("Authorization timed out or was cancelled")};
-    }
-    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
-        const QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
-        return {false, err.isEmpty() ? QStringLiteral("Operation failed") : err.left(200)};
-    }
-    return {true, {}};
-}
-
-// rpm repository ids from the system repo configuration (read-only INI
-// parse of the directories dnf5 reads) with their enabled flag. This is
-// the source of truth: PackageKit 1.4 dropped GetRepoList/SetRepoEnabled,
-// and a disabled repo has no cache to discover it from.
-QHash<QString, bool> rpmRepoConfigStates()
-{
-    QHash<QString, bool> out;
-    const QStringList dirs = {
-        QStringLiteral("/etc/yum.repos.d"),
-        QStringLiteral("/etc/dnf/dnf.repo.d"),
-    };
-    for (const auto &dir : dirs) {
-        QDir d(dir);
-        const auto files = d.entryList({QStringLiteral("*.repo")}, QDir::Files);
-        for (const auto &file : files) {
-            QSettings ini(dir + QLatin1Char('/') + file, QSettings::IniFormat);
-            const auto groups = ini.childGroups();
-            for (const auto &group : groups) {
-                ini.beginGroup(group);
-                const bool enabled = ini.value(QStringLiteral("enabled"), 1).toInt() != 0;
-                ini.endGroup();
-                out.insert(group, enabled); // later files win, like dnf
-            }
-        }
-    }
-    return out;
-}
-
-// M1.1 backend: flip the enabled flag of one rpm repository. Preferred
-// path is the installed helper (single polkit action, auth_admin_keep);
-// fallback is direct pkexec dnf5, which prompts every time. No transaction
-// is ever started; the id is validated so it can never introduce arguments.
-SourceModel::ToggleResult pkSetRepoEnabled(const QString &repoId, bool enabled)
-{
-    static const QRegularExpression validId(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._:-]*$"));
-    if (!validId.match(repoId).hasMatch()) {
-        return {false, QStringLiteral("Invalid repository id: %1").arg(repoId)};
-    }
-    const QString action = enabled ? QStringLiteral("enable") : QStringLiteral("disable");
-    if (privHelperInstalled()) {
-        return runPrivileged({privHelperPath(), QStringLiteral("toggle-repo"), action, repoId});
-    }
-    return runPrivileged({QStringLiteral("dnf5"), QStringLiteral("config-manager"), action, repoId});
-}
-
-// M1.1 backend: system Flatpak remote through the helper (shared
-// auth_admin_keep window with the rpm path). Returns false when the helper
-// is not installed so the caller can fall back to libflatpak/polkit.
-bool helperSetRemoteEnabled(const QString &remoteId, bool enabled, SourceModel::ToggleResult *result)
-{
-    if (!privHelperInstalled()) {
-        return false;
-    }
-    static const QRegularExpression validId(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._:-]*$"));
-    if (!validId.match(remoteId).hasMatch()) {
-        *result = {false, QStringLiteral("Invalid remote id: %1").arg(remoteId)};
-        return true;
-    }
-    const QString action = enabled ? QStringLiteral("enable") : QStringLiteral("disable");
-    *result = runPrivileged({privHelperPath(), QStringLiteral("toggle-remote"), action, remoteId});
-    return true;
-}
-
 } // namespace
 
 SourceModel::SourceModel(QObject *parent)
     : QAbstractListModel(parent)
 {
-    loadFixtures(); // M0 rows until real state is requested/arrives
-    connect(&m_realStateWatcher, &QFutureWatcher<QList<Row>>::finished, this,
-            [this]() { applyRows(m_realStateWatcher.result()); });
+    m_daemonWatchdog.setSingleShot(true);
+    m_daemonWatchdog.setInterval(5000);
+
+    connect(&m_flatpakWatcher, &QFutureWatcher<FlatpakLoadResult>::finished, this, [this]() {
+        const FlatpakLoadResult result = m_flatpakWatcher.result();
+        m_flatpakRows = result.rows;
+        m_flatpakError = result.error;
+        m_flatpakDone = true;
+        maybeApplyRows();
+    });
     connect(&m_toggleWatcher, &QFutureWatcher<ToggleResult>::finished, this, [this]() {
-        const ToggleResult result = m_toggleWatcher.result();
-        const QString id = m_pendingToggleId;
-        const bool enabled = m_pendingToggleEnabled;
-        m_pendingToggleId.clear();
-        if (result.ok) {
-            const auto it = std::find_if(m_rows.begin(), m_rows.end(),
-                                         [&](const Row &r) { return r.id == id; });
-            if (it != m_rows.end()) {
-                it->enabled = enabled;
-                const QModelIndex idx = index(std::distance(m_rows.begin(), it));
-                Q_EMIT dataChanged(idx, idx, {EnabledRole});
-            }
-        }
-        Q_EMIT sourceToggleFinished(result.ok, result.error, id, enabled);
+        completeToggle(m_toggleWatcher.result());
+    });
+    connect(&m_daemonWatchdog, &QTimer::timeout, this, [this]() {
+        disconnect(m_daemonReadyConnection);
+        m_daemonReadyConnection = {};
+        finishPackageKitQuery({}, QStringLiteral("PackageKit daemon did not become reachable"));
     });
 }
 
 void SourceModel::loadRealState()
 {
-    if (m_loaded)
+    if (m_loaded || m_loading)
         return;
-    // pure local reads on a worker thread (plan §6.7); the future crosses
-    // back as a value and rows are applied on the home (GUI) thread
-    m_realStateWatcher.setFuture(QtConcurrent::run([]() -> QList<Row> {
-        QList<Row> rows;
-        QString error;
 
-        // All configured rpm repositories from the repo configuration files
-        // (read-only INI parse), including disabled ones so they can be
-        // re-enabled. Joined with the local cache states for the
-        // "metadata cached" badge (§7).
-        {
-            const QHash<QString, bool> config = rpmRepoConfigStates();
-            const auto cached = Catalog::rpmRepoCacheStates(Catalog::defaultRpmMdCacheDirs());
-            QHash<QString, bool> primaryCached;
-            for (const auto &st : cached) {
-                primaryCached.insert(st.repoId, st.primaryCached);
-            }
-            QList<QString> ids = config.keys();
-            ids.sort();
-            for (const auto &id : ids) {
-                Row row;
-                row.id = id;
-                row.name = id;
-                row.kind = Kind::RpmRepo;
-                row.enabled = config.value(id);
-                row.appstreamCoverage = primaryCached.value(id, false);
-                rows.append(row);
-            }
-            if (config.isEmpty()) {
-                // no readable repo configuration: fall back to cached repos
-                for (const auto &st : cached) {
-                    Row row;
-                    row.id = st.repoId;
-                    row.name = st.repoId;
-                    row.kind = Kind::RpmRepo;
-                    row.enabled = true;
-                    row.appstreamCoverage = st.primaryCached;
-                    rows.append(row);
-                }
-            }
-        }
+    m_loading = true;
+    m_nativeDone = false;
+    m_flatpakDone = false;
+    m_nativeRows.clear();
+    m_flatpakRows.clear();
+    m_nativeError.clear();
+    m_flatpakError.clear();
 
-        // configured flatpak remotes (system + user), local state only
+    m_flatpakWatcher.setFuture(QtConcurrent::run([]() {
+        FlatpakLoadResult result;
         QVector<Catalog::FlatpakRemoteState> remotes;
-        if (Catalog::flatpakRemotes(&remotes, &error)) {
-            for (const auto &remote : remotes) {
-                Row row;
-                row.id = remote.id;
-                row.name = remote.id;
-                row.kind = Kind::FlatpakRemote;
-                row.enabled = !remote.disabled;
-                row.originUrl = remote.url;
-                row.appstreamCoverage = remote.appstreamTimestamp >= 0;
-                rows.append(row);
-            }
+        QString error;
+        if (!Catalog::flatpakRemotes(&remotes, &error)) {
+            result.error = QStringLiteral("Flatpak remote listing unavailable: %1").arg(error);
         }
-        return rows;
+        for (const Catalog::FlatpakRemoteState &remote : remotes) {
+            Row row;
+            row.backendId = remote.id;
+            row.scope = remote.scope;
+            const QString scopeName = remote.scope == Catalog::Scope::User
+                ? QStringLiteral("user") : QStringLiteral("system");
+            row.id = QStringLiteral("flatpak:%1:%2").arg(scopeName, remote.id);
+            row.name = remote.id;
+            row.kind = Kind::FlatpakRemote;
+            row.enabled = !remote.disabled;
+            row.originUrl = remote.url;
+            result.rows.append(row);
+        }
+        return result;
     }));
+
+    startPackageKitQuery();
+}
+
+void SourceModel::startPackageKitQuery()
+{
+    if (PackageKit::Daemon::isRunning()) {
+        auto *transaction = PackageKit::Daemon::getRepoList();
+        if (!transaction) {
+            finishPackageKitQuery({}, QStringLiteral("Could not start PackageKit repository listing"));
+            return;
+        }
+        m_repoListTransaction = transaction;
+        auto *rows = new QList<Row>;
+        auto *error = new QString;
+        connect(transaction, &PackageKit::Transaction::repoDetail, this,
+                [rows](const QString &repoId, const QString &description, bool enabled) {
+            if (repoId.isEmpty())
+                return;
+            Row row;
+            row.backendId = repoId;
+            row.id = QStringLiteral("packagekit:%1").arg(repoId);
+            row.name = description.isEmpty() ? repoId : description;
+            row.kind = Kind::PackageKitRepo;
+            row.scope = Catalog::Scope::System;
+            row.enabled = enabled;
+            rows->append(row);
+        });
+        connect(transaction, &PackageKit::Transaction::errorCode, this,
+                [error](PackageKit::Transaction::Error, const QString &details) {
+            if (error->isEmpty())
+                *error = details;
+        });
+        connect(transaction, &PackageKit::Transaction::finished, this,
+                [this, rows, error](PackageKit::Transaction::Exit status, uint) {
+            QString message;
+            if (status != PackageKit::Transaction::ExitSuccess || !error->isEmpty()) {
+                message = error->isEmpty()
+                    ? QStringLiteral("PackageKit repository listing failed")
+                    : QStringLiteral("PackageKit repository listing unavailable: %1").arg(*error);
+            }
+            const QList<Row> result = *rows;
+            delete rows;
+            delete error;
+            m_repoListTransaction.clear();
+            finishPackageKitQuery(result, message);
+        });
+        return;
+    }
+
+    m_daemonReadyConnection = connect(
+        PackageKit::Daemon::global(), &PackageKit::Daemon::isRunningChanged, this, [this]() {
+            if (!PackageKit::Daemon::isRunning())
+                return;
+            m_daemonWatchdog.stop();
+            disconnect(m_daemonReadyConnection);
+            m_daemonReadyConnection = {};
+            startPackageKitQuery();
+        });
+    m_daemonWatchdog.start();
+}
+
+void SourceModel::finishPackageKitQuery(const QList<Row> &rows, const QString &error)
+{
+    if (m_nativeDone)
+        return;
+    m_daemonWatchdog.stop();
+    disconnect(m_daemonReadyConnection);
+    m_daemonReadyConnection = {};
+    m_repoListTransaction.clear();
+    m_nativeRows = rows;
+    m_nativeError = error;
+    m_nativeDone = true;
+    maybeApplyRows();
+}
+
+void SourceModel::maybeApplyRows()
+{
+    if (!m_loading || !m_nativeDone || !m_flatpakDone)
+        return;
+
+    QList<Row> rows = m_nativeRows;
+    rows.append(m_flatpakRows);
+    applyRows(rows, joinedErrors(m_nativeError, m_flatpakError).join(QLatin1Char('\n')));
+    m_loading = false;
 }
 
 void SourceModel::setToggleFunction(ToggleFunction fn)
@@ -227,12 +182,22 @@ void SourceModel::setToggleFunction(ToggleFunction fn)
     m_toggleFn = std::move(fn);
 }
 
+void SourceModel::setRowsForTesting(const QList<Row> &rows)
+{
+    applyRows(rows, {});
+}
+
 void SourceModel::setSourceEnabled(const QString &id, bool enabled)
 {
     const auto it = std::find_if(m_rows.cbegin(), m_rows.cend(),
-                                 [&](const Row &r) { return r.id == id; });
+                                 [&](const Row &row) { return row.id == id; });
     if (it == m_rows.cend()) {
         Q_EMIT sourceToggleFinished(false, QStringLiteral("Unknown source: %1").arg(id), id, enabled);
+        return;
+    }
+    if (!m_pendingToggleId.isEmpty() || m_repoEnableTransaction || m_toggleWatcher.isRunning()) {
+        Q_EMIT sourceToggleFinished(false, QStringLiteral("Another source change is in progress"), id,
+                                    enabled);
         return;
     }
     if (it->enabled == enabled) {
@@ -240,63 +205,78 @@ void SourceModel::setSourceEnabled(const QString &id, bool enabled)
         return;
     }
 
+    const Row row = *it;
     m_pendingToggleId = id;
     m_pendingToggleEnabled = enabled;
-    Row row = *it; // copy for the worker thread
-    if (!m_toggleFn) {
-        m_toggleFn = [](const Row &r, bool enable) -> ToggleResult {
-            switch (r.kind) {
-            case Kind::FlatpakRemote: {
-                // user installation first: no privileges, no prompt
-                QString error;
-                if (Catalog::flatpakSetRemoteEnabled(r.id, enable, &error, /*allowSystem=*/false)) {
-                    return {true, {}};
-                }
-                // system remote: helper (shared auth_admin_keep window) or
-                // fall back to libflatpak, whose own polkit action prompts
-                ToggleResult viaHelper;
-                if (helperSetRemoteEnabled(r.id, enable, &viaHelper)) {
-                    return viaHelper;
-                }
-                if (Catalog::flatpakSetRemoteEnabled(r.id, enable, &error, /*allowSystem=*/true)) {
-                    return {true, {}};
-                }
-                return {false, error};
-            }
-            case Kind::RpmRepo:
-                return pkSetRepoEnabled(r.id, enable);
-            }
-            return {false, QStringLiteral("Unsupported source kind")};
-        };
+    m_toggleError.clear();
+
+    if (m_toggleFn) {
+        const ToggleFunction fn = m_toggleFn;
+        m_toggleWatcher.setFuture(QtConcurrent::run([fn, row, enabled]() {
+            return fn(row, enabled);
+        }));
+        return;
     }
-    // backend call on a worker thread; the result is applied on the home
-    // thread by the watcher (DBUS round-trips may block on polkit)
-    m_toggleWatcher.setFuture(QtConcurrent::run([fn = m_toggleFn, row, enabled]() -> ToggleResult {
-        return fn(row, enabled);
-    }));
+
+    if (row.kind == Kind::FlatpakRemote) {
+        m_toggleWatcher.setFuture(QtConcurrent::run([row, enabled]() {
+            QString error;
+            const bool ok = Catalog::flatpakSetRemoteEnabled(row.backendId, enabled, &error,
+                                                               row.scope);
+            return ToggleResult{ok, error};
+        }));
+        return;
+    }
+
+    if (!PackageKit::Daemon::isRunning()) {
+        completeToggle({false, QStringLiteral("PackageKit daemon is not available")});
+        return;
+    }
+    auto *transaction = PackageKit::Daemon::repoEnable(row.backendId, enabled);
+    if (!transaction) {
+        completeToggle({false, QStringLiteral("Could not start PackageKit repository change")});
+        return;
+    }
+    m_repoEnableTransaction = transaction;
+    connect(transaction, &PackageKit::Transaction::errorCode, this,
+            [this](PackageKit::Transaction::Error, const QString &details) {
+        if (m_toggleError.isEmpty())
+            m_toggleError = details;
+    });
+    connect(transaction, &PackageKit::Transaction::finished, this,
+            [this](PackageKit::Transaction::Exit status, uint) {
+        const bool ok = status == PackageKit::Transaction::ExitSuccess && m_toggleError.isEmpty();
+        const QString error = ok ? QString() : (m_toggleError.isEmpty()
+            ? QStringLiteral("PackageKit repository change failed") : m_toggleError);
+        m_repoEnableTransaction.clear();
+        completeToggle({ok, error});
+    });
 }
 
-QString SourceModel::sortModeName() const
+void SourceModel::completeToggle(const ToggleResult &result)
 {
-    return m_sortMode == SortMode::LastRefresh ? QStringLiteral("LastRefresh")
-                                               : QStringLiteral("Name");
+    const QString id = m_pendingToggleId;
+    const bool enabled = m_pendingToggleEnabled;
+    m_pendingToggleId.clear();
+    m_pendingToggleEnabled = false;
+
+    if (result.ok) {
+        const auto it = std::find_if(m_rows.begin(), m_rows.end(),
+                                     [&](const Row &row) { return row.id == id; });
+        if (it != m_rows.end()) {
+            it->enabled = enabled;
+            const QModelIndex changed = index(std::distance(m_rows.begin(), it));
+            Q_EMIT dataChanged(changed, changed, {EnabledRole});
+        }
+    }
+    Q_EMIT sourceToggleFinished(result.ok, result.error, id, enabled);
 }
 
 void SourceModel::setSortModeByName(const QString &modeName)
 {
-    const SortMode mode = modeName == QLatin1String("LastRefresh")
-        ? SortMode::LastRefresh
-        : SortMode::Name;
-    if (mode == m_sortMode)
+    if (modeName == QLatin1String("Name"))
         return;
-    m_sortMode = mode;
     Q_EMIT sortModeChanged();
-    resort();
-}
-
-bool SourceModel::sortAscending() const
-{
-    return m_sortAscending;
 }
 
 void SourceModel::setSortAscending(bool ascending)
@@ -315,32 +295,34 @@ void SourceModel::toggleSortDirection()
 
 void SourceModel::resort()
 {
-    // lastRefresh is a display string; sort by name for determinism when it
-    // cannot be parsed — honest fallback instead of a fake timestamp
-    std::stable_sort(m_rows.begin(), m_rows.end(),
-                     [this](const Row &a, const Row &b) {
-                         if (m_sortMode == SortMode::LastRefresh) {
-                             const qint64 ta = parseRefreshSeconds(a.lastRefresh);
-                             const qint64 tb = parseRefreshSeconds(b.lastRefresh);
-                             if (ta != tb)
-                                 return m_sortAscending ? ta < tb : ta > tb;
-                             return false;
-                         }
-                         const int c = a.name.compare(b.name, Qt::CaseInsensitive);
-                         return m_sortAscending ? c < 0 : c > 0;
-                     });
-    if (!m_rows.isEmpty()) {
-        beginResetModel();
-        endResetModel();
-    }
+    if (m_rows.size() < 2)
+        return;
+    beginResetModel();
+    std::stable_sort(m_rows.begin(), m_rows.end(), [this](const Row &left, const Row &right) {
+        const int byName = left.name.compare(right.name, Qt::CaseInsensitive);
+        if (byName != 0)
+            return m_sortAscending ? byName < 0 : byName > 0;
+        return left.id < right.id;
+    });
+    endResetModel();
 }
 
-void SourceModel::applyRows(const QList<Row> &rows)
+void SourceModel::applyRows(const QList<Row> &rows, const QString &error)
 {
     beginResetModel();
     m_rows = rows;
+    std::stable_sort(m_rows.begin(), m_rows.end(), [this](const Row &left, const Row &right) {
+        const int byName = left.name.compare(right.name, Qt::CaseInsensitive);
+        if (byName != 0)
+            return m_sortAscending ? byName < 0 : byName > 0;
+        return left.id < right.id;
+    });
     endResetModel();
-    resort();
+
+    if (m_loadError != error) {
+        m_loadError = error;
+        Q_EMIT loadErrorChanged();
+    }
     Q_EMIT countChanged();
     if (!m_loaded) {
         m_loaded = true;
@@ -355,9 +337,8 @@ int SourceModel::rowCount(const QModelIndex &parent) const
 
 QVariant SourceModel::data(const QModelIndex &index, int role) const
 {
-    if (!checkIndex(index, CheckIndexOption::IndexIsValid)) {
+    if (!checkIndex(index, CheckIndexOption::IndexIsValid))
         return {};
-    }
     const Row &row = m_rows.at(index.row());
     switch (role) {
     case IdRole: return row.id;
@@ -365,8 +346,8 @@ QVariant SourceModel::data(const QModelIndex &index, int role) const
     case KindRole: return QVariant::fromValue(row.kind);
     case EnabledRole: return row.enabled;
     case OriginUrlRole: return row.originUrl;
-    case AppStreamCoverageRole: return row.appstreamCoverage;
-    case LastRefreshRole: return row.lastRefresh;
+    case ScopeRole: return row.scope == Catalog::Scope::User
+            ? QStringLiteral("user") : QStringLiteral("system");
     }
     return {};
 }
@@ -379,26 +360,6 @@ QHash<int, QByteArray> SourceModel::roleNames() const
         {KindRole, "kind"},
         {EnabledRole, "enabled"},
         {OriginUrlRole, "originUrl"},
-        {AppStreamCoverageRole, "appstreamCoverage"},
-        {LastRefreshRole, "lastRefresh"},
+        {ScopeRole, "scope"},
     };
-}
-
-void SourceModel::loadFixtures()
-{
-    m_rows.append({QStringLiteral("fedora"), QStringLiteral("Fedora 45"),
-                   Kind::RpmRepo, true, QStringLiteral("https://mirrors.fedoraproject.org/metalink?repo=fedora-45"),
-                   true, QStringLiteral("Fixture: 2 h ago")});
-    m_rows.append({QStringLiteral("fedora-updates"), QStringLiteral("Fedora 45 Updates"),
-                   Kind::RpmRepo, true, QStringLiteral("https://mirrors.fedoraproject.org/metalink?repo=updates-released-f45"),
-                   true, QStringLiteral("Fixture: 2 h ago")});
-    m_rows.append({QStringLiteral("rpmfusion"), QStringLiteral("RPM Fusion for Fedora 45"),
-                   Kind::RpmRepo, true, QStringLiteral("https://mirrors.rpmfusion.org"),
-                   true, QStringLiteral("Fixture: 3 h ago")});
-    m_rows.append({QStringLiteral("flathub"), QStringLiteral("Flathub"),
-                   Kind::FlatpakRemote, true, QStringLiteral("https://dl.flathub.org/repo/"),
-                   true, QStringLiteral("Fixture: 1 h ago")});
-    m_rows.append({QStringLiteral("flathub-beta"), QStringLiteral("Flathub Beta"),
-                   Kind::FlatpakRemote, false, QStringLiteral("https://dl.flathub.org/beta-repo/"),
-                   true, QStringLiteral("Fixture: never")});
 }

@@ -8,8 +8,10 @@
 #include <AppStreamQt/bundle.h>
 #include <AppStreamQt/component.h>
 #include <AppStreamQt/icon.h>
+#include <AppStreamQt/image.h>
 #include <AppStreamQt/pool.h>
 #include <AppStreamQt/release.h>
+#include <AppStreamQt/screenshot.h>
 #include <AppStreamQt/utils.h>
 
 #include <QSet>
@@ -51,6 +53,8 @@ bool AppStreamPool::load(QString *error)
         for (const AppStream::Bundle &b : c.bundles()) {
             if (b.kind() == AppStream::Bundle::KindFlatpak && !b.id().isEmpty())
                 entry.flatpakBundleRefs.append(b.id());
+            if (b.kind() == AppStream::Bundle::KindSnap && !b.id().isEmpty())
+                entry.snapNames.append(b.id());
         }
 
         const AppStream::Launchable launchable =
@@ -103,6 +107,50 @@ bool AppStreamPool::load(QString *error)
             }
             default:
                 break; // KindRemote (network URL) and unknown kinds: skipped
+            }
+        }
+
+        // Screenshots (Discover detail-page parity): remote preview/source
+        // URL pairs from the component's own metadata. Default/primary
+        // screenshot first; screencasts and overflow entries are dropped
+        // (a TV rail never shows more than a handful).
+        constexpr int kMaxScreenshots = 6;
+        const auto allScreenshots = c.screenshotsAll();
+        for (int pass = 0; pass < 2 && entry.screenshots.size() < kMaxScreenshots; ++pass) {
+            // pass 0: default screenshots; pass 1: the rest, metadata order
+            for (const AppStream::Screenshot &s : allScreenshots) {
+                if (entry.screenshots.size() >= kMaxScreenshots)
+                    break;
+                if (s.mediaKind() != AppStream::Screenshot::MediaKindImage)
+                    continue;
+                if ((pass == 0) != s.isDefault())
+                    continue;
+                QString sourceUrl, thumbUrl;
+                int sourceWidth = 0, thumbWidth = 0;
+                for (const AppStream::Image &img : s.images()) {
+                    if (img.url().isEmpty())
+                        continue;
+                    if (img.kind() == AppStream::Image::KindSource) {
+                        // largest source image wins
+                        if (img.width() > sourceWidth) {
+                            sourceWidth = img.width();
+                            sourceUrl = img.url().toString();
+                        }
+                    } else if (img.kind() == AppStream::Image::KindThumbnail) {
+                        if (img.width() > thumbWidth) {
+                            thumbWidth = img.width();
+                            thumbUrl = img.url().toString();
+                        }
+                    }
+                }
+                if (sourceUrl.isEmpty())
+                    sourceUrl = thumbUrl;
+                if (sourceUrl.isEmpty())
+                    continue; // video-only screencast or broken entry
+                Catalog::ScreenshotEntry shot;
+                shot.imageUrl = sourceUrl;
+                shot.previewUrl = thumbUrl.isEmpty() ? sourceUrl : thumbUrl;
+                entry.screenshots.append(shot);
             }
         }
 

@@ -8,9 +8,8 @@
          available", appstreamCovered=false
       2. installed newer than every candidate: no update offer; the
          metadataNote role explains the repository metadata is stale
-      3. rpm-md cache missing for ONE repo of several: that repo contributes
-         no candidates, the cached one still parses; availability unknown
-         (≠ unavailable), not fatal
+      3. PackageKit candidate query missing: candidate availability is unknown
+         (≠ unavailable), installed state remains usable
       4. contradictory metadata across a refresh: canonical fields resolve
          deterministically (AppStream fields beat the pkg-name fallback)
       5. build failure: last-good catalog preserved, finished(false, error);
@@ -23,34 +22,15 @@
 
 #include "catalog/assembler.h"
 #include "catalog/packagekitreader.h"
+#include "catalog/snapreader.h"
+#include "catalog/snapstoremodel.h"
 #include "catalogmodel.h"
 #include "catalog/catalogstore.h"
-#include "catalog/rpmmcachereader.h"
-
-#include <QDir>
-#include <QTemporaryDir>
-#include <zlib.h>
 
 using namespace Catalog;
 
 namespace
 {
-const char *PRIMARY_XML =
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-    "<metadata xmlns=\"http://linux.duke.edu/metadata/common\" packages=\"1\">\n"
-    "<package type=\"rpm\"><name>cachedapp</name><arch>x86_64</arch>"
-    "<version epoch=\"0\" ver=\"2.0.0\" rel=\"1.fc45\"/></package>\n"
-    "</metadata>";
-
-bool writeGzip(const QString &path, const QByteArray &data)
-{
-    gzFile f = gzopen(path.toUtf8().constData(), "wb");
-    if (!f)
-        return false;
-    const int written = gzwrite(f, data.constData(), data.size());
-    gzclose(f);
-    return written == data.size();
-}
 
 AppIdentity makeWeakRpmIdentity(const QString &pkgName, const QString &version)
 {
@@ -63,12 +43,12 @@ AppIdentity makeWeakRpmIdentity(const QString &pkgName, const QString &version)
     ai.appstreamCovered = false;
 
     Artifact a;
-    a.kind = ArtifactKind::Rpm;
+    a.kind = ArtifactKind::PackageKit;
     a.pkgName = pkgName;
     a.arch = QStringLiteral("x86_64");
     a.repoId = QStringLiteral("fedora");
     ai.artifacts.append(a);
-    ai.installations.append(Installation{ArtifactKind::Rpm, a.id, Scope::System, version});
+    ai.installations.append(Installation{ArtifactKind::PackageKit, a.id, Scope::System, version});
     return ai;
 }
 
@@ -84,12 +64,12 @@ AppIdentity makeCoveredIdentity(const QString &componentId, const QString &pkgNa
     ai.appstreamCovered = true;
 
     Artifact a;
-    a.kind = ArtifactKind::Rpm;
+    a.kind = ArtifactKind::PackageKit;
     a.pkgName = pkgName;
     a.arch = QStringLiteral("x86_64");
     a.repoId = QStringLiteral("fedora");
     ai.artifacts.append(a);
-    ai.installations.append(Installation{ArtifactKind::Rpm, a.id, Scope::System,
+    ai.installations.append(Installation{ArtifactKind::PackageKit, a.id, Scope::System,
                                          installedVersion});
     return ai;
 }
@@ -101,14 +81,101 @@ class EdgeCasesTest : public QObject
 
 private Q_SLOTS:
     void weakIdentityFallbackMetadata();
-    void installedNewerThanCandidatesNoUpdate();
-    void olderDistroReleaseCandidateNotAnUpdate();
-    void partialRpmMdCacheTolerated();
+    void installedWithoutBackendUpdateIsNotOffered();
+    void packageKitUpdateResultIsAuthoritative();
+    void snapCandidatesEnrichInstalledAndConfirmClaims();
+    void snapStoreSearchModelKeepsBackendIdentity();
     void packageKitCandidatesAreAnchoredAndKeepOpaqueData();
+    void packageKitResolveInstalledMarkersCreateInstallations();
     void contradictoryMetadataResolvesCanonically();
     void assemblerFailureKeepsLastGoodAndRecovers();
     void firstEverFailureLeavesStoreEmpty();
 };
+
+void EdgeCasesTest::snapStoreSearchModelKeepsBackendIdentity()
+{
+    CatalogStore store;
+    AppIdentity claimed;
+    claimed.id = QStringLiteral("org.example.claimed.desktop");
+    claimed.name = QStringLiteral("Claimed app");
+    claimed.appstreamCovered = true;
+    claimed.availableSnapNames = {QStringLiteral("claimed-snap")};
+    store.addOrUpdateIdentity(claimed);
+    AppIdentity refreshedClaim = claimed;
+    refreshedClaim.availableSnapNames.append(QStringLiteral("another-claimed-snap"));
+    refreshedClaim.description = QStringLiteral("Refreshed app description");
+    store.addOrUpdateIdentity(refreshedClaim);
+    QCOMPARE(store.identity(claimed.id)->availableSnapNames.size(), 2);
+    QCOMPARE(store.identity(claimed.id)->description, QStringLiteral("Refreshed app description"));
+
+    AppIdentity weakPackage;
+    weakPackage.id = QStringLiteral("pkg:weak-only");
+    weakPackage.name = QStringLiteral("weak-only");
+    Artifact nativeArtifact;
+    nativeArtifact.kind = ArtifactKind::PackageKit;
+    nativeArtifact.pkgName = QStringLiteral("weak-only");
+    weakPackage.artifacts.append(nativeArtifact);
+    store.addOrUpdateIdentity(weakPackage);
+
+    SnapStoreModel model([](const QString &query, QVector<InstalledSnapRef> *out,
+                            QString *error, int limit) {
+        Q_UNUSED(error);
+        Q_UNUSED(limit);
+        InstalledSnapRef snap;
+        snap.name = query.isEmpty() ? QStringLiteral("featured-snap")
+                                    : (query == QLatin1String("claimed")
+                                           ? QStringLiteral("claimed-snap") : query);
+        snap.title = QStringLiteral("Store result");
+        out->append(snap);
+        return true;
+    });
+    model.setCatalogStore(&store);
+
+    QTRY_COMPARE_WITH_TIMEOUT(model.count(), 1, 2000);
+    QCOMPARE(model.data(model.index(0), SnapStoreModel::SnapIdRole).toString(),
+             QStringLiteral("snap:featured-snap"));
+    QCOMPARE(model.data(model.index(0), SnapStoreModel::SnapTitleRole).toString(),
+             QStringLiteral("Store result"));
+    QVERIFY(store.contains(QStringLiteral("snap:featured-snap")));
+    QVERIFY(!store.identity(QStringLiteral("snap:featured-snap"))->appstreamCovered);
+
+    CatalogModel catalog;
+    catalog.setStore(&store);
+    CatalogFilterModel discover;
+    discover.setSource(&catalog);
+    discover.setSection(CatalogModel::Section::Discover);
+    QCOMPARE(discover.rowCount(), 2); // AppStream + Snap; weak native-package-only stays hidden
+
+    model.setSearchText(QStringLiteral("editor"));
+    QTRY_COMPARE_WITH_TIMEOUT(model.data(model.index(0), SnapStoreModel::SnapIdRole).toString(),
+                              QStringLiteral("snap:editor"), 3000);
+    QVERIFY(!store.contains(QStringLiteral("snap:featured-snap")));
+    AppIdentity installed = *store.identity(QStringLiteral("snap:editor"));
+    Installation snapInstallation;
+    snapInstallation.kind = ArtifactKind::Snap;
+    snapInstallation.artifactKey = QStringLiteral("snap:editor");
+    snapInstallation.scope = Scope::System;
+    installed.installations.append(snapInstallation);
+    store.addOrUpdateIdentity(installed);
+
+    model.setSearchText(QStringLiteral("claimed"));
+    QTRY_COMPARE_WITH_TIMEOUT(model.data(model.index(0), SnapStoreModel::SnapIdRole).toString(),
+                              QStringLiteral("snap:claimed-snap"), 3000);
+    QVERIFY(store.contains(QStringLiteral("snap:editor"))); // installed identity survives query change
+    QVERIFY(store.contains(QStringLiteral("org.example.claimed.desktop")));
+    QVERIFY(!store.contains(QStringLiteral("snap:claimed-snap")));
+    QVERIFY(store.identity(QStringLiteral("org.example.claimed.desktop"))
+                ->hasSnapArtifact());
+    QCOMPARE(discover.rowCount(), 2); // installed editor + claimed app in the shared listing
+
+    model.setSearchText(QStringLiteral("other-result"));
+    QTRY_COMPARE_WITH_TIMEOUT(model.data(model.index(0), SnapStoreModel::SnapIdRole).toString(),
+                              QStringLiteral("snap:other-result"), 3000);
+    QVERIFY(store.contains(QStringLiteral("org.example.claimed.desktop")));
+    QVERIFY(!store.identity(QStringLiteral("org.example.claimed.desktop"))
+                 ->hasSnapArtifact()); // stale search source removed, canonical app remains
+    QVERIFY(store.contains(QStringLiteral("snap:editor")));
+}
 
 // §7 row 1 — no AppStream component
 void EdgeCasesTest::weakIdentityFallbackMetadata()
@@ -131,96 +198,106 @@ void EdgeCasesTest::weakIdentityFallbackMetadata()
              Catalog::IdentityQuality::Weak);
 }
 
-// §7 row 2 — installed newer than every candidate
-void EdgeCasesTest::installedNewerThanCandidatesNoUpdate()
+// Native update decisions come from backend-designated candidates, not
+// package-version syntax or distro release tags.
+void EdgeCasesTest::installedWithoutBackendUpdateIsNotOffered()
 {
-    AppIdentity ai = makeCoveredIdentity(QStringLiteral("org.example.staleapp"),
-                                         QStringLiteral("staleapp"),
-                                         QStringLiteral("A stale app"),
-                                         QStringLiteral("2.0.0-1.fc45"));
-    Version old1; old1.version = QStringLiteral("1.9.0-1.fc45"); old1.sourceId = QStringLiteral("fedora");
-    Version old2; old2.version = QStringLiteral("1.8.0-3.fc45"); old2.sourceId = QStringLiteral("updates");
-    ai.artifacts.first().versions = {old1, old2};
+    AppIdentity identity = makeCoveredIdentity(QStringLiteral("org.example.staleapp"),
+                                               QStringLiteral("staleapp"),
+                                               QStringLiteral("A stale app"),
+                                               QStringLiteral("2.0.0-1"));
+    Version candidate;
+    candidate.version = QStringLiteral("99.0.0-1");
+    identity.artifacts.first().versions = {candidate};
+    QVERIFY(!identity.hasUpdate());
 
-    QVERIFY(!ai.hasUpdate()); // no update offered
-
-    CatalogStore store;
-    store.swapCatalog({ai});
-    CatalogModel model;
-    model.setStore(&store);
-    const QModelIndex idx = model.index(0, 0, {});
-    QCOMPARE(model.data(idx, CatalogModel::StatusRole).value<CatalogModel::Status>(),
-             CatalogModel::Status::IsInstalled);
-    QCOMPARE(model.data(idx, CatalogModel::MetadataNoteRole).toString(),
-             QStringLiteral("Installed version is newer than repository metadata"));
-
-    // counterpart: a newer candidate exists → update offered, note cleared
-    Version newer; newer.version = QStringLiteral("2.1.0-1.fc45"); newer.sourceId = QStringLiteral("updates");
-    ai.artifacts.first().versions.append(newer);
-    QVERIFY(ai.hasUpdate());
-    store.swapCatalog({ai});
-    QCOMPARE(model.data(idx, CatalogModel::StatusRole).value<CatalogModel::Status>(),
-             CatalogModel::Status::UpdateAvailable);
-    QCOMPARE(model.data(idx, CatalogModel::MetadataNoteRole).toString(), QString());
+    candidate.updateCandidate = true;
+    candidate.updateKind = UpdateKind::Stable;
+    identity.artifacts.first().versions = {candidate};
+    QVERIFY(identity.hasUpdate());
 }
 
-// M3.2 downgrade protection — repo metadata for an OLDER distro release
-// (fc44 candidate while fc45 installed) must never read as an update, even
-// when its version number compares higher (qt 84.fc45 vs 85.fc44 class).
-void EdgeCasesTest::olderDistroReleaseCandidateNotAnUpdate()
+// Installed Snap candidates enrich confirmed identities and AppStream claims;
+// Store search may separately introduce weak snap:<name> catalog rows.
+void EdgeCasesTest::snapCandidatesEnrichInstalledAndConfirmClaims()
 {
-    // direct: the exact artifact seen live (repo ships 85.fc44, 84.fc45 installed)
-    QVERIFY(!Catalog::isUpdateCandidate(QStringLiteral("1:4.8.7-84.fc45"),
-                                        QStringLiteral("1:4.8.7-85.fc44")));
-    QVERIFY(!Catalog::isUpdateCandidate(QStringLiteral("0.4.2-4.fc45"),
-                                        QStringLiteral("1:0.4.2-4.fc44")));
-    // same-release bumps stay updates (epoch bump on same release)
-    QVERIFY(Catalog::isUpdateCandidate(QStringLiteral("0.4.2-4.fc44"),
-                                       QStringLiteral("1:0.4.2-4.fc44")));
-    QVERIFY(Catalog::isUpdateCandidate(QStringLiteral("6.19.6-cachyos1.fc43"),
-                                       QStringLiteral("6.19.9-cachyos1.fc43")));
-    // untagged (rolling) candidates never blocked; rpm numeric segment order
-    QVERIFY(Catalog::isUpdateCandidate(QStringLiteral("2.9-2"), QStringLiteral("2.13-3")));
-    // only the installed side tagged: candidate without tag is not held back
-    QVERIFY(Catalog::isUpdateCandidate(QStringLiteral("1.0-1.fc45"), QStringLiteral("2.0")));
+    AppIdentity covered;
+    covered.id = QStringLiteral("org.example.snappy.desktop");
+    covered.name = QStringLiteral("Snappy app");
+    covered.appstreamCovered = true;
+    covered.availableSnapNames = {QStringLiteral("snappy-app")};
 
-    // end-to-end: identity shows NO update offer for the cross-release artifact
-    AppIdentity ai = makeCoveredIdentity(QStringLiteral("org.example.qtlegacy"),
-                                         QStringLiteral("qtlegacy"),
-                                         QStringLiteral("Qt legacy"),
-                                         QStringLiteral("1:4.8.7-84.fc45"));
-    Version crossRelease; crossRelease.version = QStringLiteral("1:4.8.7-85.fc44");
-    crossRelease.sourceId = QStringLiteral("updates");
-    ai.artifacts.first().versions = {crossRelease};
-    QVERIFY(!ai.hasUpdate());
+    AppIdentity installed;
+    installed.id = QStringLiteral("snap:installed-snap");
+    installed.name = QStringLiteral("installed-snap");
+    Artifact snapArtifact;
+    snapArtifact.kind = ArtifactKind::Snap;
+    snapArtifact.pkgName = QStringLiteral("installed-snap");
+    snapArtifact.branch = QStringLiteral("latest/stable");
+    snapArtifact.id = QStringLiteral("snap:installed-snap");
+    installed.artifacts.append(snapArtifact);
+    Installation snapInstallation;
+    snapInstallation.kind = ArtifactKind::Snap;
+    snapInstallation.artifactKey = QStringLiteral("snap:installed-snap");
+    snapInstallation.installedVersion = QStringLiteral("9.8");
+    installed.installations.append(snapInstallation);
 
-    CatalogStore store;
-    store.swapCatalog({ai});
-    CatalogModel model;
-    model.setStore(&store);
-    const QModelIndex idx = model.index(0, 0, {});
-    QCOMPARE(model.data(idx, CatalogModel::StatusRole).value<CatalogModel::Status>(),
-             CatalogModel::Status::IsInstalled);
-    QCOMPARE(model.data(idx, CatalogModel::MetadataNoteRole).toString(),
-             QStringLiteral("Installed version is newer than repository metadata"));
+    QVector<AppIdentity> identities{covered, installed};
+    QVector<InstalledSnapRef> candidates;
+    InstalledSnapRef store1;
+    store1.name = QStringLiteral("snappy-app");
+    store1.version = QStringLiteral("2.0");
+    store1.channel = QStringLiteral("latest/stable");
+    candidates.append(store1);
+    InstalledSnapRef store2;
+    store2.name = QStringLiteral("installed-snap");
+    store2.version = QStringLiteral("9.9");
+    store2.updateVersion = QStringLiteral("9.9");
+    store2.updateCandidate = true;
+    candidates.append(store2);
+
+    mergeSnapCandidates(identities, candidates);
+
+    QCOMPARE(identities.size(), 2); // candidate data never creates listings
+    // AppStream claim confirmed: one installable snap artifact
+    const AppIdentity *coveredId = nullptr;
+    for (const AppIdentity &ai : identities)
+        if (ai.id == QStringLiteral("org.example.snappy.desktop"))
+            coveredId = &ai;
+    QVERIFY(coveredId);
+    QCOMPARE(coveredId->artifacts.size(), 1);
+    QCOMPARE(coveredId->artifacts.first().id, QStringLiteral("snap:snappy-app"));
+    QVERIFY(!coveredId->artifacts.first().versions.isEmpty());
+    // installed snap artifact enriched with the backend-marked update
+    const AppIdentity *installedId = nullptr;
+    for (const AppIdentity &ai : identities)
+        if (ai.id == QStringLiteral("snap:installed-snap"))
+            installedId = &ai;
+    QVERIFY(installedId);
+    QVERIFY(installedId->hasUpdate());
+    QCOMPARE(installedId->artifacts.first().versions.last().version,
+        QStringLiteral("9.9"));
 }
 
-// §7 row 3 — one repo cached, one repo missing its metadata
-void EdgeCasesTest::partialRpmMdCacheTolerated()
+void EdgeCasesTest::packageKitUpdateResultIsAuthoritative()
 {
-    QTemporaryDir tmp;
-    const QString cached = tmp.path() + QStringLiteral("/cached-repo-0123456789abcdef/repodata");
-    const QString empty = tmp.path() + QStringLiteral("/empty-repo-0123456789abcdef/repodata");
-    QDir().mkpath(cached);
-    QDir().mkpath(empty);
-    QVERIFY(writeGzip(cached + QStringLiteral("/primary.xml.gz"), QByteArray(PRIMARY_XML)));
+    QVector<AppIdentity> identities;
+    AppIdentity identity = makeWeakRpmIdentity(QStringLiteral("sample"), QStringLiteral("1.0"));
+    identities.append(identity);
 
-    QString error;
-    const auto out = rpmMdCandidates({tmp.path()}, &error);
-    QCOMPARE(out.size(), 1); // only the cached repo contributes
-    QCOMPARE(out.first().name, QStringLiteral("cachedapp"));
-    QCOMPARE(out.first().repo, QStringLiteral("cached-repo"));
-    QVERIFY2(error.isEmpty(), qPrintable(error)); // partial cache is not an error
+    InstalledPackage candidate;
+    candidate.name = QStringLiteral("sample");
+    candidate.arch = QStringLiteral("x86_64");
+    candidate.version = QStringLiteral("0.9");
+    mergePackageKitCandidates(identities, {candidate});
+    QVERIFY(!identities.first().hasUpdate());
+
+    candidate.version = QStringLiteral("0.8");
+    candidate.updateCandidate = true;
+    candidate.updateKind = UpdateKind::Security;
+    mergePackageKitCandidates(identities, {candidate});
+    QVERIFY(identities.first().hasUpdate());
+    QCOMPARE(identities.first().artifacts.first().versions.last().updateKind, UpdateKind::Security);
 }
 
 void EdgeCasesTest::packageKitCandidatesAreAnchoredAndKeepOpaqueData()
@@ -297,6 +374,54 @@ void EdgeCasesTest::packageKitCandidatesAreAnchoredAndKeepOpaqueData()
              QStringLiteral("installed-candidate-token"));
 }
 
+// No installed-package enumeration: installed native state comes from the
+// backend's own markers in the resolve() package-ID data field. A marker
+// match creates the canonical native installation; an unmarked match stays
+// availability-only; update candidates (getUpdates) never install.
+void EdgeCasesTest::packageKitResolveInstalledMarkersCreateInstallations()
+{
+    AppIdentity covered;
+    covered.id = QStringLiteral("org.example.covered.desktop");
+    covered.name = QStringLiteral("Covered app");
+    covered.appstreamCovered = true;
+    covered.availablePkgNames = {QStringLiteral("covered-pkg")};
+
+    QVector<AppIdentity> identities{covered};
+    QVector<InstalledPackage> candidates;
+    for (const QString &id : {
+             // one installed marker (creates the installation + version)
+             QStringLiteral("covered-pkg;1.5;x86_64;installed:fedora"),
+             // unmarked available candidate (version only, no installation)
+             QStringLiteral("covered-pkg;1.6;x86_64;updates:fedora"),
+             // getUpdates-style update candidate (never an installation)
+             QStringLiteral("covered-pkg;2.0;x86_64;stable:updates")}) {
+        InstalledPackage package;
+        QVERIFY(PackageKitReader::parsePackageId(id, &package));
+        candidates.append(package);
+    }
+    candidates.last().updateCandidate = true;
+    candidates.last().updateKind = UpdateKind::Stable;
+
+    mergePackageKitCandidates(identities, candidates);
+
+    QCOMPARE(identities.size(), 1);
+    const AppIdentity &ai = identities.first();
+    QCOMPARE(ai.artifacts.size(), 1);
+    QCOMPARE(ai.artifacts.first().id, QStringLiteral("package:covered-pkg:x86_64"));
+    QCOMPARE(ai.artifacts.first().versions.size(), 3);
+
+    // exactly ONE installation, from the installed marker only
+    QCOMPARE(ai.installations.size(), 1);
+    const Installation &inst = ai.installations.first();
+    QCOMPARE(inst.kind, ArtifactKind::PackageKit);
+    QCOMPARE(inst.artifactKey, QStringLiteral("package:covered-pkg:x86_64"));
+    QCOMPARE(inst.scope, Scope::System);
+    QCOMPARE(inst.installedVersion, QStringLiteral("1.5"));
+
+    // the backend-marked candidate makes the identity updateable
+    QVERIFY(ai.hasUpdate());
+}
+
 // §7 row 4 — contradictory metadata resolves deterministically (D1 rule:
 // AppStream fields beat the pkg-name fallback, both directions reproducible)
 void EdgeCasesTest::contradictoryMetadataResolvesCanonically()
@@ -308,7 +433,7 @@ void EdgeCasesTest::contradictoryMetadataResolvesCanonically()
     QVERIFY(ai);
     QCOMPARE(ai->summary, QString());
 
-    // refresh: same rpm package now resolves to an AppStream component —
+    // refresh: same native package now resolves to an AppStream component —
     // canonical fields flip to the complete AppStream metadata
     store.swapCatalog({makeCoveredIdentity(QStringLiteral("org.example.htop"),
                                            QStringLiteral("htop"),

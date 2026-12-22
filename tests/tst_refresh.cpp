@@ -185,10 +185,7 @@ void RefreshTest::filterCountReemittedAfterSourceReset()
 
 // M3 sorting: the filter proxy must order rows by name/version/date/size in
 // both directions while the underlying store order stays untouched.
-// M3.6.1: the detail page's action list is built from artifactAt() —
-// installed/available versions must survive, and EVR comparison (not string
-// inequality) must judge "5:153.9.0-2" == "153.9.0-2" (the IceCat remove
-// bug: the button said "Update" and ran a no-op dnf5 update).
+// Update eligibility is backend-authoritative; version syntax is opaque.
 void RefreshTest::artifactsActionFieldsSurviveEvrEquivalence()
 {
     AppIdentity ai;
@@ -197,54 +194,45 @@ void RefreshTest::artifactsActionFieldsSurviveEvrEquivalence()
     ai.name = QStringLiteral("GNU IceCat");
     ai.appstreamCovered = true;
 
-    Artifact rpm;
-    rpm.kind = ArtifactKind::PackageKit;
-    rpm.pkgName = QStringLiteral("icecat");
-    rpm.arch = QStringLiteral("x86_64");
-    rpm.repoId.clear();
-    rpm.id = QStringLiteral("package:icecat:x86_64");
-    Version cand;
-    cand.version = QStringLiteral("153.9.0-2.rh1.fc45"); // epoch-less candidate
-    cand.packageData = QStringLiteral("opaque-backend-token");
-    rpm.versions.append(cand);
+    Artifact package;
+    package.kind = ArtifactKind::PackageKit;
+    package.pkgName = QStringLiteral("icecat");
+    package.arch = QStringLiteral("x86_64");
+    package.id = QStringLiteral("package:icecat:x86_64");
+    Version candidate;
+    candidate.version = QStringLiteral("153.9.0-2");
+    candidate.packageData = QStringLiteral("opaque-backend-token");
+    package.versions.append(candidate);
     Version announcement;
     announcement.version = QStringLiteral("999.0");
     announcement.sourceId = QStringLiteral("appstream");
-    rpm.versions.append(announcement);
-    ai.artifacts.append(rpm);
+    package.versions.append(announcement);
+    ai.artifacts.append(package);
 
     Installation inst;
-    inst.kind = ArtifactKind::Rpm;
-    inst.artifactKey = rpm.id;
+    inst.kind = ArtifactKind::PackageKit;
+    inst.artifactKey = package.id;
     inst.scope = Scope::System;
-    inst.installedVersion = QStringLiteral("5:153.9.0-2.rh1.fc45"); // rpm EVR
+    inst.installedVersion = QStringLiteral("opaque-installed-version");
     ai.installations.append(inst);
 
     ArtifactsSubModel sub;
-    sub.reset({rpm}, {inst});
+    sub.reset({package}, {inst});
 
     QCOMPARE(sub.rowCount(), 1);
-    // epoch decides only when BOTH sides carry one
-    QCOMPARE(ArtifactsSubModel::compareVersionStrings(
-                 QStringLiteral("153.9.0-2.rh1.fc45"),
-                 QStringLiteral("5:153.9.0-2.rh1.fc45")), 0);
-    // explicit epochs still order strictly
-    QCOMPARE(ArtifactsSubModel::compareVersionStrings(
-                 QStringLiteral("5:1.0-1"), QStringLiteral("6:1.0-1")), -1);
-    QCOMPARE(ArtifactsSubModel::compareVersionStrings(
-                 QStringLiteral("6:1.0-1"), QStringLiteral("5:9.9-1")), 1);
-    // epoch-less pair falls through to ver-release comparison
-    QCOMPARE(ArtifactsSubModel::compareVersionStrings(
-                 QStringLiteral("2.10.0-1.fc45"), QStringLiteral("3.0.0-1.fc45")), -1);
     const QVariantMap a = sub.artifactAt(0);
-    QCOMPARE(a.value("artifactId").toString(), rpm.id);
+    QCOMPARE(a.value("artifactId").toString(), package.id);
     QCOMPARE(a.value("kindPackageKit").toBool(), true);
     QCOMPARE(a.value("packageData").toString(), QStringLiteral("opaque-backend-token"));
     QCOMPARE(a.value("sourceOrigin").toString(), QString());
-    QCOMPARE(a.value("installedVersion").toString(),
-             QStringLiteral("5:153.9.0-2.rh1.fc45"));
-    QCOMPARE(a.value("availableVersion").toString(),
-             QStringLiteral("153.9.0-2.rh1.fc45"));
+    QCOMPARE(a.value("installedVersion").toString(), QStringLiteral("opaque-installed-version"));
+    QCOMPARE(a.value("availableVersion").toString(), QStringLiteral("153.9.0-2"));
+    QCOMPARE(a.value("updateCandidate").toBool(), false);
+    QVERIFY(!ai.hasUpdate());
+
+    package.versions[0].updateCandidate = true;
+    sub.reset({package}, {inst});
+    QCOMPARE(sub.artifactAt(0).value("updateCandidate").toBool(), true);
 }
 
 void RefreshTest::sortModesOrderRowsPredictably()
@@ -261,16 +249,16 @@ void RefreshTest::sortModesOrderRowsPredictably()
         ai.quality = IdentityQuality::Strong;
         ai.appstreamCovered = true;
         Catalog::Artifact a;
-        a.kind = Catalog::ArtifactKind::Rpm;
+        a.kind = Catalog::ArtifactKind::PackageKit;
         a.pkgName = id;
-        a.id = QStringLiteral("rpm:%1:x86_64:").arg(id);
+        a.id = QStringLiteral("package:%1:x86_64:").arg(id);
         a.sizeBytes = size;
         Catalog::Version v;
         v.version = QString::fromLatin1(ver);
         a.versions.append(v);
         ai.artifacts.append(a);
         Catalog::Installation inst;
-        inst.kind = Catalog::ArtifactKind::Rpm;
+        inst.kind = Catalog::ArtifactKind::PackageKit;
         inst.artifactKey = a.id;
         inst.installedVersion = QString::fromLatin1(ver);
         inst.installedAt = date;
@@ -317,14 +305,14 @@ void RefreshTest::sortModesOrderRowsPredictably()
     QCOMPARE(names(), (QStringList{QStringLiteral("Ccc"), QStringLiteral("bbb"), QStringLiteral("AAA")}));
     dump("name-desc");
 
-    // Version: EVR compare — 1.2 < 1.11 < 2.4 (string compare would give 1.11 < 1.2)
+    // Version values are opaque; sort them lexically for display only.
     filter.setSortAscending(true);
     filter.setSortModeByName(QStringLiteral("Version"));
     QCOMPARE(filter.sortModeName(), QStringLiteral("Version"));
     dump("version-?asc");
-    QCOMPARE(names(), (QStringList{QStringLiteral("AAA"), QStringLiteral("Ccc"), QStringLiteral("bbb")}));
+    QCOMPARE(names(), (QStringList{QStringLiteral("Ccc"), QStringLiteral("AAA"), QStringLiteral("bbb")}));
     filter.toggleSortDirection();
-    QCOMPARE(names(), (QStringList{QStringLiteral("bbb"), QStringLiteral("Ccc"), QStringLiteral("AAA")}));
+    QCOMPARE(names(), (QStringList{QStringLiteral("bbb"), QStringLiteral("AAA"), QStringLiteral("Ccc")}));
 
     // InstallDate: B(1000) < A(2000) < C(3000)
     filter.setSortAscending(true);

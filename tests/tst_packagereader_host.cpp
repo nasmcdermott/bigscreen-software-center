@@ -32,63 +32,84 @@ class PackageReaderHostTest : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
-    void packageKitEnumeratesInstalledPackages();
+    void packageKitReturnsAuthoritativeUpdates();
+    void packageKitResolvesClaimedNames();
     void flatpakEnumeratesRefsAndRemotes();
     void appstreamMetadataExtracted();
 
 };
 
-void PackageReaderHostTest::packageKitEnumeratesInstalledPackages()
+void PackageReaderHostTest::packageKitReturnsAuthoritativeUpdates()
 {
-    if (!PackageKit::Daemon::isRunning())
-        QSKIP("PackageKitQt does not report the daemon as running");
-    const auto roles = PackageKit::Daemon::roles();
-    const qulonglong getPackagesMask = qulonglong{1} << PackageKit::Transaction::RoleGetPackages;
-    if (!(roles & getPackagesMask))
-        QSKIP("PackageKit backend does not support GetPackages");
-
+    // NOTE: no isRunning() pre-check here. PackageKitQt resolves the daemon's
+    // service owner asynchronously, so an immediate isRunning() read is a
+    // false negative even when packagekitd is on the system bus. PackageKitReader
+    // waits (bounded) for isRunningChanged itself and reports honestly if the
+    // daemon never appears.
     PackageKitReader reader;
-    QSignalSpy ready(&reader, &PackageKitReader::packagesReady);
+    QSignalSpy ready(&reader, &PackageKitReader::updatesReady);
     reader.readPackages();
     QTRY_VERIFY_WITH_TIMEOUT(!ready.isEmpty(), 120000);
     QCOMPARE(ready.size(), 1);
     if (!ready.first().at(0).toBool()) {
-        const QString error = ready.first().at(3).toString();
-        if (error.contains(QLatin1String("does not support installed-package enumeration"))
-            || error.contains(QLatin1String("Could not start PackageKit"))) {
+        const QString error = ready.first().at(2).toString();
+        if (error.contains(QLatin1String("Could not start PackageKit"))
+            || error.contains(QLatin1String("timed out"))) {
             QSKIP(qPrintable(error));
         }
         QFAIL(qPrintable(error));
     }
 
-    const QString candidateError = ready.first().at(3).toString();
-    if (candidateError.contains(QLatin1String("does not support the NotInstalled filter")))
-        QSKIP(qPrintable(candidateError));
-    QVERIFY2(candidateError.isEmpty(), qPrintable(candidateError));
+    // The update set is whatever the backend says: on a fully up-to-date
+    // host it is legitimately EMPTY, so emptiness is not a failure.
+    const auto updates = qvariant_cast<QVector<InstalledPackage>>(ready.first().at(1));
+    for (const InstalledPackage &package : updates) {
+        QVERIFY(!package.name.isEmpty());
+        QVERIFY(!package.packageId.isEmpty());
+        QVERIFY(package.updateCandidate);
+        QCOMPARE(package.packageId.split(QLatin1Char(';')).size(), 4);
+        QCOMPARE(package.name, package.packageId.section(QLatin1Char(';'), 0, 0));
+        // GetUpdates carries the update type in the data field, never an
+        // installed marker — update candidates are not installations.
+        QVERIFY2(!PackageKitReader::isInstalled(package),
+                 qPrintable(package.packageId));
+    }
+}
 
-    const auto installed = qvariant_cast<QVector<InstalledPackage>>(ready.first().at(1));
-    const auto available = qvariant_cast<QVector<InstalledPackage>>(ready.first().at(2));
-    QVERIFY(!installed.isEmpty());
-    for (const InstalledPackage &package : installed) {
-        QVERIFY(!package.name.isEmpty());
-        QVERIFY(!package.packageId.isEmpty());
+// Discover parity: the catalog resolves exactly the package names AppStream
+// claims instead of enumerating every package (one D-Bus signal per package
+// gets the peer disconnected by the broker on busy hosts). This exercises
+// the bounded resolve path against the real backend, including the
+// installed-state marker in the package-ID data field.
+void PackageReaderHostTest::packageKitResolvesClaimedNames()
+{
+    PackageKitReader reader;
+    QSignalSpy resolved(&reader, &PackageKitReader::candidatesReady);
+    reader.resolveCandidates({QStringLiteral("glibc")}); // installed on any Fedora host
+    QTRY_VERIFY_WITH_TIMEOUT(!resolved.isEmpty(), 120000);
+    QCOMPARE(resolved.size(), 1);
+    if (!resolved.first().at(0).toBool())
+        QSKIP(qPrintable(resolved.first().at(2).toString()));
+    const auto packages = qvariant_cast<QVector<InstalledPackage>>(resolved.first().at(1));
+    QVERIFY(!packages.isEmpty());
+    bool someInstalled = false;
+    for (const InstalledPackage &package : packages) {
+        QCOMPARE(package.name, QStringLiteral("glibc"));
         QCOMPARE(package.packageId.split(QLatin1Char(';')).size(), 4);
-        QCOMPARE(package.name, package.packageId.section(QLatin1Char(';'), 0, 0));
+        someInstalled = someInstalled || PackageKitReader::isInstalled(package);
     }
-    for (const InstalledPackage &package : available) {
-        QVERIFY(!package.name.isEmpty());
-        QVERIFY(!package.packageId.isEmpty());
-        QCOMPARE(package.packageId.split(QLatin1Char(';')).size(), 4);
-        QCOMPARE(package.name, package.packageId.section(QLatin1Char(';'), 0, 0));
-    }
+    QVERIFY2(someInstalled, "resolve() must carry installed markers for installed packages");
 }
 
 void PackageReaderHostTest::flatpakEnumeratesRefsAndRemotes()
 {
     QVector<InstalledFlatpakRef> refs;
     QString error;
-    // success means "enumeration ran"; zero refs is a valid host state
-    QVERIFY2(flatpakInstalledRefs(&refs, &error), qPrintable(error));
+    QString updateError;
+    // success means installed-state enumeration ran; zero refs is valid.
+    QVERIFY2(flatpakInstalledRefs(&refs, &error, &updateError), qPrintable(error));
+    if (!updateError.isEmpty())
+        qInfo() << "Flatpak update query unavailable:" << updateError;
     for (const InstalledFlatpakRef &r : refs) {
         QVERIFY(r.name.contains(QLatin1Char('.')));
         QVERIFY(r.kindLabel == QLatin1String("app") || r.kindLabel == QLatin1String("runtime"));

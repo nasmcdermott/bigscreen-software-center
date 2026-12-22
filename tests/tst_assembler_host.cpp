@@ -35,11 +35,11 @@ private Q_SLOTS:
 void AssemblerHostTest::initTestCase()
 {
     PackageKitReader reader;
-    QSignalSpy ready(&reader, &PackageKitReader::packagesReady);
+    QSignalSpy ready(&reader, &PackageKitReader::updatesReady);
     reader.readPackages();
     QTRY_VERIFY_WITH_TIMEOUT(!ready.isEmpty(), 120000);
     if (!ready.first().at(0).toBool())
-        QSKIP(qPrintable(ready.first().at(3).toString()));
+        QSKIP(qPrintable(ready.first().at(2).toString()));
 }
 
 void AssemblerHostTest::assemblerProducesRealCatalog()
@@ -69,18 +69,20 @@ void AssemblerHostTest::assemblerProducesRealCatalog()
     }
 
     // known-application resolution (plan task 4): firefox is installed
-    // and covered by appstream metadata
+    // and covered by appstream metadata. Installed state comes from the
+    // stage-2 resolve() markers (no D-Bus enumeration — the broker
+    // disconnects peers flooded by getPackages), so the identity must
+    // carry a native installation.
     // (component id has no .desktop suffix — accept either spelling or the
     // weak fallback)
     QVERIFY(store.contains(QStringLiteral("org.mozilla.firefox"))
             || store.contains(QStringLiteral("org.mozilla.firefox.desktop"))
             || store.contains(QStringLiteral("pkg:firefox")));
 
-    // Installed native packages surface in catalog identities, and every
-    // installed Flatpak app ref surfaces as SOME identity (strong component
-    // id or weak flatpak: fallback).
-    QString error;
-    QVERIFY(store.contains(QStringLiteral("pkg:glibc")));
+    // Native installed state surfaces as PackageKit installations on
+    // AppStream-anchored identities (resolve markers), and every installed
+    // Flatpak app ref surfaces as SOME identity (strong component id or
+    // weak flatpak: fallback).
     int installedNativeArtifacts = 0;
     for (const AppIdentity &ai : identities) {
         for (const Installation &installation : ai.installations) {
@@ -89,18 +91,19 @@ void AssemblerHostTest::assemblerProducesRealCatalog()
         }
     }
     QVERIFY(installedNativeArtifacts > 0);
-    bool someStrong = false, someWeak = false;
+    bool someStrong = false;
     for (const AppIdentity &ai : identities) {
         if (ai.quality == IdentityQuality::Strong && ai.appstreamCovered)
             someStrong = true;
-        if (ai.quality == IdentityQuality::Weak && ai.hasInstallation())
-            someWeak = true;
     }
     QVERIFY(someStrong);
-    QVERIFY(someWeak);
 
+    // every installed Flatpak app ref surfaces as SOME identity (strong
+    // component id or weak flatpak: fallback)
     QVector<InstalledFlatpakRef> refs;
-    QVERIFY(flatpakInstalledRefs(&refs, &error));
+    QString flatpakError;
+    QVERIFY2(flatpakInstalledRefs(&refs, &flatpakError),
+             qPrintable(flatpakError));
     for (const InstalledFlatpakRef &ref : refs) {
         if (ref.kindLabel != QLatin1String("app"))
             continue;

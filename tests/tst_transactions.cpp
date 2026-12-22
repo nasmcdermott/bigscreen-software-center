@@ -50,12 +50,15 @@ private Q_SLOTS:
     void packageIdForNameRoundtrip();
     void errorSurface();
     void needsRebootForwarding();
-    void rpmNameParsing();
+    void packageNameParsing();
     void packageKitIdParsing();
     void selectionDefaultsAndToggle();
     void packageOperationsDispatchExactIds();
     void removeResolvesCanonicalIdsAndCompletes();
     void removeResolutionFailureIsSurfaced();
+    void snapCheckSelectsAndAppliesRefreshes();
+    void snapSingleRemoveApplies();
+    void firmwareAppliesPerDevice();
 };
 
 void TransactionStoreTest::availableVersionsMapping()
@@ -151,15 +154,15 @@ void TransactionStoreTest::packageKitIdParsing()
     QVERIFY(!Catalog::PackageKitReader::parsePackageId(QStringLiteral("pkg;1;x86_64;repo"), nullptr));
 }
 
-void TransactionStoreTest::rpmNameParsing()
+void TransactionStoreTest::packageNameParsing()
 {
-    // "name;version;arch;repo" — PackageKit package-id format
-    QCOMPARE(TransactionStore::rpmNameFromId(QStringLiteral("kernel;6.19.8;x86_64;updates")),
+    // "name;version;arch;data" — PackageKit package-ID format
+    QCOMPARE(TransactionStore::packageNameFromId(QStringLiteral("kernel;6.19.8;x86_64;updates")),
         QStringLiteral("kernel"));
-    QCOMPARE(TransactionStore::rpmNameFromId(QStringLiteral("weird;name;with;semis;x86_64;repo")),
+    QCOMPARE(TransactionStore::packageNameFromId(QStringLiteral("weird;name;with;semis;x86_64;repo")),
         QStringLiteral("weird"));
-    QCOMPARE(TransactionStore::rpmNameFromId(QStringLiteral("nosemicolon")), QString());
-    QCOMPARE(TransactionStore::rpmNameFromId(QString()), QString());
+    QCOMPARE(TransactionStore::packageNameFromId(QStringLiteral("nosemicolon")), QString());
+    QCOMPARE(TransactionStore::packageNameFromId(QString()), QString());
 }
 
 /*
@@ -256,8 +259,9 @@ void TransactionStoreTest::removeResolvesCanonicalIdsAndCompletes()
     store.attach(&client);
     QSignalSpy completed(&store, &TransactionStore::transactionFinished);
 
-    // input's repo may be empty; the store extracts only rpm name, then the
-    // resolver supplies PackageKit's canonical installed package id.
+    // input's repo field may be empty; the store extracts only the package
+    // name, then the resolver supplies PackageKit's canonical installed
+    // package id for the host backend.
     store.removePackages({QStringLiteral("icecat;153.9.0-2;x86_64;")});
 
     QCOMPARE(resolveNames, QStringList({QStringLiteral("icecat")}));
@@ -266,6 +270,109 @@ void TransactionStoreTest::removeResolvesCanonicalIdsAndCompletes()
     QCOMPARE(completed.count(), 1);
     QVERIFY(completed.first().first().toBool());
     QVERIFY(store.statusText().isEmpty());
+}
+
+// Check chain: PackageKit ids + snap store revisions land together; every
+// row starts checked; updateAll applies the selected snap set through the
+// snap bridge (one change at a time).
+void TransactionStoreTest::snapCheckSelectsAndAppliesRefreshes()
+{
+    PkClient client(noOpTestOperations());
+    SnapBridge::TestOperations snapOps;
+    QStringList refreshed;
+    snapOps.refresh = [&](const QString &name) { refreshed.append(name); };
+    SnapBridge snapBridge(snapOps);
+    TransactionStore store;
+    store.attach(&client);
+    store.attachSnap(&snapBridge);
+
+    QSignalSpy applied(&store, &TransactionStore::updatesApplied);
+    QSignalSpy finished(&store, &TransactionStore::transactionFinished);
+
+    // run the real check chain: PackageKit resolves first (empty native set),
+    // then the snap half lands through the bridge signal
+    store.checkUpdates();
+    QVariantList snaps;
+    QVariantMap snap;
+    snap.insert(QStringLiteral("name"), QStringLiteral("firefox"));
+    snap.insert(QStringLiteral("installedRevision"), QStringLiteral("5100"));
+    snap.insert(QStringLiteral("revision"), QStringLiteral("5200"));
+    snap.insert(QStringLiteral("version"), QStringLiteral("148.0.1"));
+    snaps.append(snap);
+    Q_EMIT snapBridge.updatesResolved(snaps);
+
+    // snap rows appear and start selected (Discover parity)
+    QCOMPARE(store.snapUpdates().size(), 1);
+    QVERIFY(store.selectionInitialized());
+    QCOMPARE(store.selectedKeys().value(QStringLiteral("snap:firefox")).toBool(), true);
+
+    // updateAll applies the selected set through the snap bridge
+    store.updateAll();
+    QCOMPARE(refreshed, QStringList({QStringLiteral("firefox")}));
+    QCOMPARE(store.rowStates().value(QStringLiteral("snap:firefox"))
+                 .toMap().value(QStringLiteral("state")).toString(),
+        QStringLiteral("done"));
+    QCOMPARE(applied.count(), 1);
+    Q_UNUSED(finished);
+}
+
+// Detail-page remove: one snap change, updatesApplied refreshes the catalog.
+void TransactionStoreTest::snapSingleRemoveApplies()
+{
+    SnapBridge::TestOperations snapOps;
+    QStringList removed;
+    snapOps.remove = [&](const QString &name) { removed.append(name); };
+    SnapBridge snapBridge(snapOps);
+    TransactionStore store;
+    store.attachSnap(&snapBridge);
+
+    QSignalSpy applied(&store, &TransactionStore::updatesApplied);
+    QSignalSpy completed(&store, &TransactionStore::transactionFinished);
+
+    store.removeSnap(QStringLiteral("firefox"));
+    QCOMPARE(removed, QStringList({QStringLiteral("firefox")}));
+    QCOMPARE(applied.count(), 1);
+    QVERIFY(completed.first().first().toBool());
+}
+
+// Firmware applies per device through fwupd, outside the app update chain.
+void TransactionStoreTest::firmwareAppliesPerDevice()
+{
+    PkClient client(noOpTestOperations());
+    FwupdBridge::TestOperations fwOps;
+    QStringList installed;
+    fwOps.install = [&](const QString &deviceId) { installed.append(deviceId); };
+    FwupdBridge fwBridge(fwOps);
+    TransactionStore store;
+    store.attach(&client);
+    store.attachFwupd(&fwBridge);
+
+    QSignalSpy applied(&store, &TransactionStore::updatesApplied);
+    QSignalSpy completed(&store, &TransactionStore::transactionFinished);
+
+    // run the real check chain: fwupd is the last backend consulted, and
+    // the store's checking flag stays set until its signal lands
+    store.checkUpdates();
+    QVariantList fw;
+    QVariantMap device;
+    device.insert(QStringLiteral("deviceId"), QStringLiteral("dev-1"));
+    device.insert(QStringLiteral("deviceName"), QStringLiteral("UEFI dbx"));
+    device.insert(QStringLiteral("currentVersion"), QStringLiteral("1"));
+    device.insert(QStringLiteral("updateVersion"), QStringLiteral("2"));
+    fw.append(device);
+    Q_EMIT fwBridge.updatesResolved(fw);
+
+    QCOMPARE(store.fwupdUpdates().size(), 1);
+    QVERIFY(store.fwupdUpdates().first().toMap()
+                .value(QStringLiteral("deviceId")).toString()
+            == QStringLiteral("dev-1"));
+    store.applyFirmware(QStringLiteral("dev-1"));
+    QCOMPARE(installed, QStringList({QStringLiteral("dev-1")}));
+    QCOMPARE(applied.count(), 1);
+    QVERIFY(completed.first().first().toBool());
+    QCOMPARE(store.rowStates().value(QStringLiteral("dev-1"))
+                 .toMap().value(QStringLiteral("state")).toString(),
+        QStringLiteral("done"));
 }
 
 void TransactionStoreTest::removeResolutionFailureIsSurfaced()

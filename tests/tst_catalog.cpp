@@ -65,13 +65,13 @@ private Q_SLOTS:
     void sourceFilterKeepsIdentityMerged();
     void visibilityPolicyForWeakIdentities();
     void searchMatchesArtifactPkgName();
-    void availableVersionPicksEvrNewestNotLexicographic();
+    void availableVersionPrefersBackendUpdateCandidate();
 };
 
 void CatalogTest::identityRowsMerged()
 {
-    // 12 M0 fixture rows merged into 10 identities; Firefox RPM+Flatpak and
-    // Kdenlive Flatpak+RPM are one row each.
+    // 12 M0 fixture rows merged into 10 identities; Firefox PackageKit+Flatpak and
+    // Kdenlive Flatpak+PackageKit are one row each.
     CatalogModel model;
     QCOMPARE(model.rowCount(), 10);
 
@@ -169,7 +169,7 @@ void CatalogTest::derivedStatusMatrix()
     for (int i = 0; i < model.rowCount(); ++i) {
         const QString id = idOf(i);
         if (id == QStringLiteral("org.mozilla.firefox.desktop"))
-            // RPM installed; Flatpak candidate only (no install) must NOT
+            // PackageKit installed; Flatpak candidate only (no install) must NOT
             // flip the identity to UpdateAvailable
             QCOMPARE(int(statusOf(i)), int(CatalogModel::Status::IsInstalled));
         else if (id == QStringLiteral("org.libreoffice.LibreOffice.desktop"))
@@ -214,12 +214,10 @@ void CatalogTest::identityLevelVersionRoles()
     QFAIL("VLC identity not found");
 }
 
-void CatalogTest::availableVersionPicksEvrNewestNotLexicographic()
+void CatalogTest::availableVersionPrefersBackendUpdateCandidate()
 {
-    // libsolv cache fossils carry older-release builds: installed
-    // 1.28.9-1.fc45 with candidates [1.28.9-1.fc44 (fossil), 1.28.10-1.fc45
-    // (real)]. String compare picked the fossil as the "available" target
-    // and the Updates page offered downgrades (live bug, user report).
+    // Version syntax is opaque. The backend-marked candidate takes precedence
+    // over ordinary available versions regardless of their string ordering.
     Catalog::CatalogStore store;
     CatalogModel model;
     model.setStore(&store);
@@ -230,23 +228,23 @@ void CatalogTest::availableVersionPicksEvrNewestNotLexicographic()
     ai.quality = Catalog::IdentityQuality::Strong;
     ai.appstreamCovered = true;
     Catalog::Artifact a;
-    a.kind = Catalog::ArtifactKind::Rpm;
+    a.kind = Catalog::ArtifactKind::PackageKit;
     a.pkgName = QStringLiteral("testapp");
     a.arch = QStringLiteral("x86_64");
-    a.id = QStringLiteral("rpm:testapp:x86_64:");
+    a.id = QStringLiteral("package:testapp:x86_64:");
     Catalog::Version fossil;
     fossil.version = QStringLiteral("1.28.9-1.fc44");
     fossil.sourceId = QStringLiteral("updates");
-    fossil.updateKind = Catalog::UpdateKind::Stable;
     Catalog::Version real;
     real.version = QStringLiteral("1.28.10-1.fc45");
     real.sourceId = QStringLiteral("updates");
+    real.updateCandidate = true;
     real.updateKind = Catalog::UpdateKind::Stable;
     a.versions.append(fossil);
     a.versions.append(real);
     ai.artifacts.append(a);
     ai.installations.append(
-        Catalog::Installation{Catalog::ArtifactKind::Rpm, a.id, Catalog::Scope::System,
+        Catalog::Installation{Catalog::ArtifactKind::PackageKit, a.id, Catalog::Scope::System,
                               QStringLiteral("1.28.9-1.fc45")});
     QVERIFY(store.addOrUpdateIdentity(ai));
 
@@ -269,9 +267,10 @@ void CatalogTest::availableVersionPicksEvrNewestNotLexicographic()
                               Q_ARG(int, availRole));
     QCOMPARE(avail.toString(), QStringLiteral("1.28.10-1.fc45")); // not the fossil
     QVERIFY(ai.hasUpdate());
-    // the fossil alone must never claim an update for a fc45 system
+    // Arbitrary package versions do not become updates just because their
+    // strings appear newer; only a backend-designated update is actionable.
     AppIdentity fossilOnly = ai;
-    fossilOnly.artifacts.first().versions.removeLast();
+    fossilOnly.artifacts.first().versions.last().updateCandidate = false;
     QVERIFY(!fossilOnly.hasUpdate());
 }
 
@@ -288,7 +287,7 @@ void CatalogTest::sectionMembership()
     QVERIFY(updates.contains(QStringLiteral("org.kde.kdenlive.desktop")));
     // Installed: identities with any installation (an update-bearing
     // identity is also listed — update is a refinement of installed).
-    // Desktop-Discover parity: applications only, weak rpm-only system
+    // Desktop-Discover parity: applications only, weak native-package-only system
     // packages are not listed.
     QVariantList installed = filteredIds(model, CatalogModel::Section::Installed);
     QCOMPARE(installed.size(), 6);
@@ -390,14 +389,14 @@ void CatalogTest::canonicalSourceLabels()
         const QString label = idx.data(CatalogModel::SourceOriginRole).toString();
         if (id == QStringLiteral("org.mozilla.firefox.desktop")
             || id == QStringLiteral("org.kde.kdenlive.desktop")) {
-            // one RPM + one Flatpak artifact: neutral multi-source label,
+            // one PackageKit + one Flatpak artifact: neutral multi-source label,
             // no source priority (M1 plan D1)
             QCOMPARE(label, QStringLiteral("Multiple sources"));
         } else if (id == QStringLiteral("htop.desktop")
                    || id == QStringLiteral("org.libreoffice.LibreOffice.desktop")) {
-            QCOMPARE(label, QStringLiteral("Fedora 45"));
+            QCOMPARE(label, QStringLiteral("fedora"));
         } else if (id == QStringLiteral("org.videolan.VLC.desktop")) {
-            QCOMPARE(label, QStringLiteral("RPM Fusion"));
+            QCOMPARE(label, QStringLiteral("rpmfusion"));
         } else if (id == QStringLiteral("org.keepassxc.KeePassXC.desktop")) {
             QCOMPARE(label, QStringLiteral("Flathub"));
         }
@@ -481,7 +480,7 @@ void CatalogTest::sourceFilterKeepsIdentityMerged()
     filter.setSource(&model);
     filter.setSection(CatalogModel::Section::Discover);
 
-    // Firefox carries an RPM artifact (fedora) AND a Flatpak artifact
+    // Firefox carries a PackageKit artifact (fedora) AND a Flatpak artifact
     // (flathub) in one identity — a source filter must never fragment it
     // (M1 acceptance: identity-level filtering without fragmentation)
     const auto idsInFilter = [&filter]() {
@@ -503,7 +502,7 @@ void CatalogTest::sourceFilterKeepsIdentityMerged()
 void CatalogTest::visibilityPolicyForWeakIdentities()
 {
     // Desktop-Discover parity (user directive): Home/Discover/Installed list
-    // applications (appstream covered or flatpak-bearing); weak rpm-only
+    // applications (appstream covered or flatpak-bearing); weak native-package-only
     // identities appear in no browsable listing.
     Catalog::CatalogStore store;
     CatalogModel model;
@@ -515,13 +514,13 @@ void CatalogTest::visibilityPolicyForWeakIdentities()
     weakApp.quality = Catalog::IdentityQuality::Weak;
     weakApp.appstreamCovered = false;
     Catalog::Artifact a;
-    a.kind = Catalog::ArtifactKind::Rpm;
+    a.kind = Catalog::ArtifactKind::PackageKit;
     a.pkgName = QStringLiteral("weakthing");
     a.arch = QStringLiteral("x86_64");
-    a.id = QStringLiteral("rpm:weakthing:x86_64:");
+    a.id = QStringLiteral("package:weakthing:x86_64:");
     weakApp.artifacts.append(a);
     weakApp.installations.append(
-        Catalog::Installation{Catalog::ArtifactKind::Rpm, a.id, Catalog::Scope::System,
+        Catalog::Installation{Catalog::ArtifactKind::PackageKit, a.id, Catalog::Scope::System,
                               QStringLiteral("1.0")});
     store.addOrUpdateIdentity(weakApp);
 

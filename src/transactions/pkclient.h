@@ -62,11 +62,9 @@ public:
     Q_INVOKABLE void updatePackageIds(const QStringList &packageIds);
     Q_INVOKABLE void installPackageIds(const QStringList &packageIds);
     Q_INVOKABLE void removePackageIds(const QStringList &packageIds);
-    // resolve installed package ids for the given rpm NAMES, then remove —
-    // the dnf5 backend rejects NEVRA ids whose repo field is empty
-    // ("No packages found"), so removes must go through PackageKit's own
-    // resolve output (Discover resolves before removing the same way)
-    Q_INVOKABLE void resolveThenRemove(const QStringList &rpmNames);
+    // Resolve installed package IDs for the given package names, then remove
+    // through PackageKit's resolved IDs.
+    Q_INVOKABLE void resolveThenRemove(const QStringList &packageNames);
     Q_INVOKABLE void refreshOfflineState();
     Q_INVOKABLE void requestReboot();
 

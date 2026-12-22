@@ -7,18 +7,24 @@
     from the identity the user came from; the artifacts submodel updates in
     place after transactions (§6.2), so Install flips to Remove live.
 
-    Actions run per artifact through transactionStore (M3.3): rpm via
+    Actions run per artifact through transactionStore (M3.3): native packages via
     PackageKit (polkit prompt is the system agent's own UI), flatpak via
     FlatpakTransaction. Remove is a two-step confirm — a stray Return must
     never uninstall anything.
 
     Keyboard contract (arrows + Return + Back only):
-      Up/Down   move between the action buttons
-      Left      back to the rail
+      Up/Down   move between the action buttons and the screenshots rail
+      Left      back to the rail (action row top edge also returns)
       Return    run the focused action (remove: arm, then confirm)
-      Back      the shell closes the page and restores the opening section
+                on a screenshot preview: open the full-screen viewer
+      Back      the shell closes the page and restores the opening section;
+                when the screenshot viewer is open it closes the viewer
+                first (backStep)
 
-    Screenshots and reviews arrive with M3.5 (network).
+    Screenshots (Discover detail-page parity): AppStream remote media shown
+    as a preview rail; Return opens the full image, Left/Right switches,
+    Back returns to the rail. Images are content media (like the icons),
+    not metadata network sources.
 */
 
 pragma ComponentBehavior: Bound
@@ -41,6 +47,20 @@ FocusScope {
     height: parent ? parent.height : 0
 
     signal railLeft()
+
+    // -1: viewer closed; otherwise the index into detail.screenshots shown
+    // full-screen. Back closes the viewer before the shell closes the page
+    // (routed through backStep()).
+    property int viewerIndex: -1
+
+    // shell contract: consumes Back while the viewer is open
+    function backStep() {
+        if (page.viewerIndex < 0)
+            return false;
+        page.viewerIndex = -1;
+        screenshotsRail.focusPreview();
+        return true;
+    }
 
     // opaque page background — the loader covers the section page entirely
     Rectangle {
@@ -70,18 +90,15 @@ FocusScope {
 
     // ── M3.6.1: explicit action list (Discover parity) ─────────────────
     // One entry per (artifact, verb). An installed artifact with a
-    // GENUINELY newer candidate (EVR compare, not string compare —
-    // IceCat's epoch-less installed string vs epoch'd candidate made the
-    // old single-button layout run a no-op update for "Remove") offers
-    // BOTH Update and Remove. Reactive on the artifacts submodel's
-    // reset-driven properties, so the list follows transactions.
+    // backend-designated update candidate offers BOTH Update and Remove.
+    // Reactive on the artifacts submodel's reset-driven properties, so the
+    // list follows transactions.
     readonly property var actionList: {
         const out = [];
         const art = page.artifacts;
         if (!art)
             return out;
         void art.hasInstalled;   // reactive dependency (reset emits these)
-        void art.metadataNote;
         const n = art.rowCount();
         for (let i = 0; i < n; ++i) {
             const a = art.artifactAt(i);
@@ -90,9 +107,7 @@ FocusScope {
             const installed = a.installedVersion;
             const available = a.availableVersion;
             if (installed !== "") {
-                const evrNewer = available !== "" && available !== installed
-                    && art.compareVersionStrings(available, installed) > 0;
-                if (evrNewer) {
+                if (a.updateCandidate) {
                     out.push({ aid: a.artifactId, isFlatpak: !a.kindPackageKit,
                                installed: installed, available: available,
                                packageData: a.packageData, verb: "Update" });
@@ -143,7 +158,7 @@ FocusScope {
     function storeKeyForArtifact(artifactId) {
         if (!artifactId)
             return "";
-        if (artifactId.startsWith("package:") || artifactId.startsWith("rpm:")) {
+        if (artifactId.startsWith("package:")) {
             const parts = artifactId.split(":");
             return parts.length > 1 ? parts[1] : "";
         }
@@ -154,12 +169,10 @@ FocusScope {
         return "";
     }
 
-    // PackageKit ID: "name;version;arch;data". An empty data field is
-    // valid; the backend resolves the enabled source. The old rpm: fixture
-    // form remains accepted during test-fixture migration.
+    // PackageKit ID: "name;version;arch;data". The fourth field is opaque
+    // backend transaction data, not repository provenance.
     function nativePackageId(artifactId, version, packageData) {
-        if (!artifactId || (!artifactId.startsWith("package:")
-                            && !artifactId.startsWith("rpm:")))
+        if (!artifactId || !artifactId.startsWith("package:"))
             return "";
         const parts = artifactId.split(":");
         const name = parts.length > 1 ? parts[1] : "";
@@ -179,14 +192,36 @@ FocusScope {
         return artifactId ? artifactId.startsWith("flatpak:") : false;
     }
 
-    // verb-routed actions: the button decides (Remove ALWAYS removes —
-    // the version fields only feed id construction). String-comparing
-    // installed/available to pick the verb made IceCat's Remove run a
-    // no-op update instead ("5:153.9.0-2" vs "153.9.0-2": same version
-    // by EVR, different strings).
+    function artifactIsSnap(artifactId) {
+        return artifactId ? artifactId.startsWith("snap:") : false;
+    }
+
+    function snapName(artifactId) {
+        if (!artifactIsSnap(artifactId))
+            return "";
+        return artifactId.substring("snap:".length);
+    }
+
+    // Verb-routed actions: the button decides (Remove ALWAYS removes —
+    // version values are opaque and only feed PackageKit ID construction).
     function runAction(aid, isFlatpak, verb, installed, available, packageData) {
         if (!page.txs || page.txs.busy)
             return;
+        if (artifactIsSnap(aid)) {
+            const name = page.snapName(aid);
+            if (name === "")
+                return;
+            if (verb === "Update") {
+                page.txs.updateSnap(name);
+            } else if (verb === "Remove") {
+                page.txs.removeSnap(name);
+            } else {
+                // installs need the AppStream-claimed snap confirmed by the
+                // store; install actions are offered only then
+                page.txs.installSnap(name);
+            }
+            return;
+        }
         if (isFlatpak) {
             const ref = page.flatpakRef(aid);
             if (ref === "")
@@ -314,7 +349,7 @@ FocusScope {
                     objectName: "appDetailPage.actionRow"
 
                     // model is page.actionList — JS objects with the verb
-                    // decided up front (EVR-compared); the button never
+                    // decided up front from backend flags; the button never
                     // re-derives it from string version inequality
                     required property int index
                     required property var modelData
@@ -349,6 +384,9 @@ FocusScope {
                     Keys.onDownPressed: (event) => {
                         if (actionRow.index + 1 < actionsRepeater.count) {
                             actionsRepeater.itemAt(actionRow.index + 1).forceActiveFocus();
+                        } else if (screenshotsSection.visible
+                                   && screenshotsRail.count > 0) {
+                            screenshotsRail.focusPreview();
                         }
                         event.accepted = true;
                     }
@@ -405,24 +443,6 @@ FocusScope {
             }
         }
 
-        Text {
-            width: column.width
-            // live from the submodel when covered (recomputed on catalog
-            // rebuilds). The openDetail payload note applies ONLY when the
-            // view has no model row at all — a model-backed page must not
-            // resurrect a stale captured note after the state it described
-            // is gone (the note outlived an uninstall: found live)
-            readonly property bool modelBacked: artifacts !== null
-            visible: modelBacked
-                     ? artifacts.metadataNote !== ""
-                     : (page.detail && page.detail.note !== "")
-            text: modelBacked
-                  ? artifacts.metadataNote
-                  : (page.detail ? page.detail.note : "")
-            font.pixelSize: Bigscreen.Units.defaultFontPixelSize - 2
-            color: Kirigami.Theme.neutralTextColor
-            wrapMode: Text.Wrap
-        }
 
         Text {
             width: column.width
@@ -431,6 +451,118 @@ FocusScope {
             font.pixelSize: Bigscreen.Units.defaultFontPixelSize - 1
             color: Kirigami.Theme.disabledTextColor
             wrapMode: Text.Wrap
+        }
+
+        // ── screenshots (Discover detail-page parity) ───────────────────
+        Column {
+            id: screenshotsSection
+            width: column.width
+            spacing: Kirigami.Units.gridUnit / 2
+            visible: page.detail && page.detail.screenshots
+                     && page.detail.screenshots.length > 0
+
+            SectionHeader {
+                width: column.width
+                title: "Screenshots"
+                subtitle: page.detail && page.detail.screenshots
+                    ? page.detail.screenshots.length + " images" : ""
+            }
+
+            // preview rail: one focusable row; Up returns to the last action
+            // button, Down stays (last focusable row). Return opens the
+            // full-screen viewer; Left at the first preview is unused (the
+            // page's Left = railLeft stays with the action rows only, so a
+            // stray Left never dumps the user out of the page mid-browse)
+            ListView {
+                id: screenshotsRail
+                objectName: "appDetailPage.screenshotsRail"
+
+                width: column.width
+                height: column.width * 9 / 16
+                orientation: ListView.Horizontal
+                boundsBehavior: Flickable.StopAtBounds
+                clip: true
+                spacing: Kirigami.Units.gridUnit
+                model: page.detail && page.detail.screenshots
+                       ? page.detail.screenshots : []
+                currentIndex: 0
+                keyNavigationEnabled: false
+
+                // focus follows the delegate (manual Left/Right), and the
+                // current index follows focus so the view scrolls along
+                function focusPreview() {
+                    if (count > 0 && currentItem)
+                        currentItem.forceActiveFocus();
+                }
+
+                delegate: FocusScope {
+                    id: shotCard
+
+                    required property int index
+                    required property var modelData
+
+                    readonly property int cardWidth:
+                        screenshotsRail.width * 0.58
+
+                    width: cardWidth
+                    height: screenshotsRail.height
+
+                    onActiveFocusChanged: {
+                        if (activeFocus)
+                            screenshotsRail.currentIndex = shotCard.index;
+                    }
+
+                    Keys.onReturnPressed: (event) => {
+                        page.viewerIndex = shotCard.index;
+                        viewer.forceActiveFocus();
+                        event.accepted = true;
+                    }
+                    Keys.onLeftPressed: (event) => {
+                        if (shotCard.index > 0) {
+                            const prev = screenshotsRail.itemAtIndex(shotCard.index - 1);
+                            if (prev)
+                                prev.forceActiveFocus();
+                        }
+                        event.accepted = true;
+                    }
+                    Keys.onRightPressed: (event) => {
+                        if (shotCard.index + 1 < screenshotsRail.count) {
+                            const next = screenshotsRail.itemAtIndex(shotCard.index + 1);
+                            if (next)
+                                next.forceActiveFocus();
+                        }
+                        event.accepted = true;
+                    }
+                    Keys.onUpPressed: (event) => {
+                        if (actionsRepeater.count > 0)
+                            actionsRepeater.itemAt(actionsRepeater.count - 1)
+                                .forceActiveFocus();
+                        event.accepted = true;
+                    }
+                    Keys.onDownPressed: (event) => {
+                        // last focusable row on the page: stay put
+                        event.accepted = true;
+                    }
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: Kirigami.Units.cornerRadius * 2
+                        color: Kirigami.Theme.alternateBackgroundColor
+                        border.width: shotCard.activeFocus ? 4 : 0
+                        border.color: Kirigami.Theme.highlightColor
+
+                        Image {
+                            anchors.fill: parent
+                            anchors.margins: Kirigami.Units.smallSpacing
+                            source: shotCard.modelData.preview !== ""
+                                    ? shotCard.modelData.preview
+                                    : shotCard.modelData.image
+                            fillMode: Image.PreserveAspectFit
+                            asynchronous: true
+                        }
+                    }
+                }
+            }
         }
 
         // ── metadata rows ───────────────────────────────────────────────
@@ -628,5 +760,71 @@ FocusScope {
             }
         }
 
+    }
+
+    // ── full-screen screenshot viewer ───────────────────────────────────
+    // Opened with Return on a preview (viewerIndex >= 0). Owns all keys
+    // while open: Left/Right switches, Return/Back closes (Back reaches
+    // backStep via the shell's BackHandler). Dimmed backdrop keeps the
+    // couch-reading contrast; focus never leaves the page (D2).
+    Rectangle {
+        id: viewer
+        objectName: "appDetailPage.screenshotViewer"
+
+        anchors.fill: parent
+        visible: page.viewerIndex >= 0
+        color: Qt.rgba(0, 0, 0, 0.92)
+        z: 10
+
+        property int imageCount: page.detail && page.detail.screenshots
+                                 ? page.detail.screenshots.length : 0
+        property var currentShot: page.viewerIndex >= 0
+                                  && imageCount > page.viewerIndex
+                                  ? page.detail.screenshots[page.viewerIndex] : null
+
+        Keys.onLeftPressed: (event) => {
+            if (page.viewerIndex > 0)
+                page.viewerIndex -= 1;
+            event.accepted = true;
+        }
+        Keys.onRightPressed: (event) => {
+            if (page.viewerIndex + 1 < imageCount)
+                page.viewerIndex += 1;
+            event.accepted = true;
+        }
+        Keys.onReturnPressed: (event) => {
+            page.backStep();
+            event.accepted = true;
+        }
+        Keys.onBackPressed: (event) => {
+            event.accepted = true; // shell BackHandler routes backStep()
+        }
+        Keys.onEscapePressed: (event) => {
+            page.backStep();
+            event.accepted = true;
+        }
+
+        onVisibleChanged: {
+            if (!visible && screenshotsRail.count > 0)
+                screenshotsRail.focusPreview();
+        }
+
+        Image {
+            anchors.fill: parent
+            anchors.margins: Kirigami.Units.gridUnit * 2
+            source: viewer.currentShot ? viewer.currentShot.image : ""
+            fillMode: Image.PreserveAspectFit
+            asynchronous: true
+        }
+
+        Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: Kirigami.Units.gridUnit
+            text: viewer.imageCount > 0
+                  ? (page.viewerIndex + 1) + " / " + viewer.imageCount : ""
+            font.pixelSize: Bigscreen.Units.defaultFontPixelSize
+            color: Qt.rgba(1, 1, 1, 0.7)
+        }
     }
 }

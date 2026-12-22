@@ -10,6 +10,7 @@
 #include <QtTest>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QAbstractItemModel>
 #include <QVariantList>
 
 #include <functional>
@@ -40,6 +41,19 @@ namespace
 {
 // anchor-column bookkeeping on the home page (findChild does not traverse
 // Loader-delegated pages; walk the item tree)
+QQuickItem *findQuickItem(QQuickItem *root, const QString &name)
+{
+    if (!root)
+        return nullptr;
+    if (root->objectName() == name)
+        return root;
+    for (QQuickItem *child : root->childItems()) {
+        if (QQuickItem *found = findQuickItem(child, name))
+            return found;
+    }
+    return nullptr;
+}
+
 int homeAnchorCol(ShellHarness &harness, QQuickWindow *win)
 {
     std::function<QQuickItem *(QQuickItem *)> findHome =
@@ -100,9 +114,12 @@ private Q_SLOTS:
     void searchReceivesAndRetainsFocus();
     void dialogFocusCaptureAndRestore();
     void homeCardGridNavigation();
+    void homeRecommendationsIgnoreUnrankedStoreRows();
     void bannerPickCycling();
     void homeRowNavigatesEveryApp();
     void discoverGridAndChipsNavigation();
+    void snapStoreSearchIsRemoteOperable();
+    void newStuffSectionIsRemoteOperable();
     void listSectionsNavigation();
     void updatesCheckButtonReachable();
     void sortBarInitialLabelsMatchModelState();
@@ -243,6 +260,7 @@ void NavigationTest::eachSectionHasDeterministicInitialFocus()
         QStringLiteral("listRow"),        // installed
         QStringLiteral("listRow"),        // sources
         QStringLiteral("settings.scaleDown"),
+        QStringLiteral("newstuff.config"),
     };
 
     for (int i = 0; i < expectedFirst.size(); ++i) {
@@ -399,6 +417,45 @@ void NavigationTest::homeCardGridNavigation()
     QCOMPARE(home->property("anchorCol").toInt(), 0);
     ShellHarness::press(win, Qt::Key_Left); // row edge -> navigation rail
     QCOMPARE(harness.activeFocusName(), QStringLiteral("railDelegate.0"));
+}
+
+void NavigationTest::homeRecommendationsIgnoreUnrankedStoreRows()
+{
+    ShellHarness homeHarness;
+    Catalog::AppIdentity snap;
+    snap.id = QStringLiteral("snap:store-result");
+    snap.name = QStringLiteral("Store result");
+    snap.summary = QStringLiteral("Unranked store search result");
+    snap.quality = Catalog::IdentityQuality::Weak;
+    snap.appstreamCovered = false;
+    snap.description = QStringLiteral("Store search description");
+    snap.homepageUrl = QStringLiteral("https://snap.example/");
+    Catalog::Artifact snapArtifact;
+    snapArtifact.id = snap.id;
+    snapArtifact.kind = Catalog::ArtifactKind::Snap;
+    snapArtifact.pkgName = QStringLiteral("store-result");
+    snap.artifacts.append(snapArtifact);
+
+    Catalog::AppIdentity app;
+    app.id = QStringLiteral("org.example.catalog-app.desktop");
+    app.name = QStringLiteral("Catalog app");
+    app.summary = QStringLiteral("AppStream application");
+    app.quality = Catalog::IdentityQuality::Strong;
+    app.appstreamCovered = true;
+    app.description = QStringLiteral("Catalog app description");
+    app.homepageUrl = QStringLiteral("https://catalog.example/");
+
+    homeHarness.installCatalogFixture({snap, app});
+    auto *win = homeHarness.loadShell(QSize(1600, 900));
+    QVERIFY(win);
+    ShellHarness::press(win, Qt::Key_Return);
+    QCOMPARE(homeHarness.activeFocusName(), QStringLiteral("featuredBanner"));
+
+    QQuickItem *banner = findQuickItem(win->contentItem(), QStringLiteral("featuredBanner"));
+    QVERIFY(banner);
+    const QVariantList picks = banner->property("picks").toList();
+    QCOMPARE(picks.size(), 1);
+    QCOMPARE(picks.first().toMap().value(QStringLiteral("identityId")).toString(), app.id);
 }
 
 // Every category row must be Right-navigable through ALL of its apps (the
@@ -619,9 +676,88 @@ void NavigationTest::discoverGridAndChipsNavigation()
     QCOMPARE(harness.activeFocusName(), QStringLiteral("discover.chip"));
 }
 
+// Snap Store results live inside Discover (shared search + grid, stable
+// snap:<name> identities); there is no standalone rail section anymore.
+void NavigationTest::snapStoreSearchIsRemoteOperable()
+{
+    harness.installCatalogFixture(CatalogModel::sharedFixtureStore()->identities());
+    harness.snapStoreModel->setCatalogStore(harness.catalogStore.get());
+    auto *win = harness.loadShell(QSize(1600, 900));
+    QVERIFY(win);
+    for (int i = 0; i < 2; ++i) // Discover: item 2 on the rail
+        ShellHarness::press(win, Qt::Key_Down);
+    ShellHarness::press(win, Qt::Key_Return);
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("discover.search"));
+
+    ShellHarness::typeText(win, QStringLiteral("zzzz-no-app-hit"));
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("discover.search"));
+    ShellHarness::press(win, Qt::Key_Down); // search -> chips; async results never steal focus
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("discover.chip"));
+    auto *grid = findQuickItem(win->contentItem(), QStringLiteral("discover.grid"));
+    QVERIFY(grid);
+    QTRY_VERIFY_WITH_TIMEOUT(harness.catalogStore->contains(QStringLiteral("snap:zzzz-no-app-hit")),
+                             5000);
+    QTRY_VERIFY_WITH_TIMEOUT(grid->property("count").toInt() > 0, 5000);
+    ShellHarness::press(win, Qt::Key_Down); // shared catalog/grid
+    QTRY_COMPARE_WITH_TIMEOUT(harness.activeFocusName(), QStringLiteral("appCard"), 3000);
+    QCOMPARE(harness.activeFocusItem()->property("anchorId").toString(),
+             QStringLiteral("snap:zzzz-no-app-hit"));
+    QVERIFY(!findQuickItem(win->contentItem(), QStringLiteral("discover.snapGrid")));
+    ShellHarness::press(win, Qt::Key_Up); // shared grid row 0 -> chips
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("discover.chip"));
+    ShellHarness::press(win, Qt::Key_Escape);
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("railDelegate.2"));
+}
+
 // M3.6: the Discover grid must be virtualized — a large catalog shows only
 // a bounded window of delegates, and remote-key navigation still reaches
 // deep rows (focus-driven internal scrolling).
+void NavigationTest::newStuffSectionIsRemoteOperable()
+{
+    auto *win = harness.loadShell(QSize(1600, 900));
+    QVERIFY(win);
+    for (int i = 0; i < 7; ++i)
+        ShellHarness::press(win, Qt::Key_Down);
+    ShellHarness::press(win, Qt::Key_Return);
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("newstuff.config"));
+
+    ShellHarness::press(win, Qt::Key_Right);
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("newstuff.config"));
+    ShellHarness::press(win, Qt::Key_Left);
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("newstuff.config"));
+    ShellHarness::press(win, Qt::Key_Return); // enable browsing and focus search
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("newstuff.search"));
+
+    QQuickItem *pageItem = findQuickItem(win->contentItem(), QStringLiteral("page.newstuff"));
+    QVERIFY(pageItem);
+    auto *engine = pageItem->findChild<QObject *>(QStringLiteral("newstuff.engine"));
+    auto *items = pageItem->findChild<QObject *>(QStringLiteral("newstuff.itemsModel"));
+    auto *results = pageItem->findChild<QObject *>(QStringLiteral("newstuff.results"));
+    QVERIFY(engine);
+    QVERIFY(items);
+    QVERIFY(results);
+    QTRY_VERIFY_WITH_TIMEOUT(engine->property("isValid").toBool()
+                                 || !engine->property("providerIDs").toStringList().isEmpty(),
+                             10000);
+    QTRY_VERIFY_WITH_TIMEOUT(!engine->property("isLoading").toBool(), 30000);
+    auto *itemsModel = qobject_cast<QAbstractItemModel *>(items);
+    auto *resultsList = qobject_cast<QQuickItem *>(results);
+    QVERIFY(itemsModel);
+    QVERIFY(resultsList);
+    QTRY_VERIFY_WITH_TIMEOUT(itemsModel->rowCount() > 0, 10000);
+    QVERIFY(resultsList->isVisible());
+    QVERIFY(resultsList->height() > 0);
+
+    ShellHarness::press(win, Qt::Key_Down);
+    QTRY_COMPARE_WITH_TIMEOUT(harness.activeFocusName(), QStringLiteral("newstuff.result"), 3000);
+    ShellHarness::press(win, Qt::Key_Up);
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("newstuff.search"));
+    ShellHarness::press(win, Qt::Key_Up);
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("newstuff.config"));
+    ShellHarness::press(win, Qt::Key_Escape);
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("railDelegate.7"));
+}
+
 void NavigationTest::settingsAdjustmentsAreRemoteOperable()
 {
     auto *win = harness.loadShell(QSize(1600, 900));
@@ -761,7 +897,7 @@ void NavigationTest::sortBarInitialLabelsMatchModelState()
 
 void NavigationTest::updatesCheckButtonReachable()
 {
-    // M3.3 fixture: real rpm updates so the selection UI and the action
+    // M3.3 fixture: real PackageKit updates so the selection UI and the action
     // buttons exist (no daemon — the store is fed via PkClient signals).
     // Must be installed before loadShell: the page reads the context
     // properties at creation.
@@ -808,24 +944,17 @@ void NavigationTest::updatesCheckButtonReachable()
 }
 
 
-// M3 regression (user report: "GNU IceCat will not uninstall. Pressing the
-// remove button does nothing."): the detail page's single action button
-// derived its verb from STRING version inequality — IceCat's installed
-// string ("153.9.0-2.rh1.fc45", no epoch) vs the PackageKit candidate
-// ("5:153.9.0-2.rh1.fc45") are the SAME version by EVR, but the page ran a
-// no-op dnf5 update instead of the removal. The action list must (a) treat
-// EVR-equal strings as installed-current → one Remove button, and (b) offer
-// BOTH Update and Remove when a genuinely newer candidate exists.
+// PackageKit marks native updates authoritatively. An ordinary available
+// version must not produce an Update action, while a backend-marked update
+// must offer both Update and Remove for an installed artifact.
 void NavigationTest::detailActionVerbsSurviveEvrEquivalence()
 {
     using Kind = Catalog::ArtifactKind;
     using UKind = Catalog::UpdateKind;
 
-    // identity 1: installed "5:153.9.0-2.rh1.fc45" (rpm db EVR, with
-    // epoch); candidate "153.9.0-2.rh1.fc45" (AppStream/dnf-cache shape,
-    // epoch-less) — string-different, EVR-EQUAL → exactly one Remove
-    // button. The old string-inequality verb pick produced "Update" here
-    // and the remove button did nothing.
+    // identity 1: installed "5:153.9.0-2.rh1.fc45" (PackageKit version field, with
+    // epoch); candidate "153.9.0-2.rh1.fc45" without an update marker →
+    // only Remove is actionable, regardless of version formatting.
     Catalog::AppIdentity icecat;
     icecat.id = QStringLiteral("org.gnu.icecat");
     icecat.quality = Catalog::IdentityQuality::Strong;
@@ -833,25 +962,25 @@ void NavigationTest::detailActionVerbsSurviveEvrEquivalence()
     icecat.summary = QStringLiteral("privacy browser");
     icecat.appstreamCovered = true;
     icecat.categories.append(QStringLiteral("Internet"));
-    Catalog::Artifact rpm;
-    rpm.kind = Kind::Rpm;
-    rpm.pkgName = QStringLiteral("icecat");
-    rpm.arch = QStringLiteral("x86_64");
-    rpm.repoId = QStringLiteral("updates");
-    rpm.id = QStringLiteral("rpm:icecat:x86_64:updates");
+    Catalog::Artifact package;
+    package.kind = Kind::PackageKit;
+    package.pkgName = QStringLiteral("icecat");
+    package.arch = QStringLiteral("x86_64");
+    package.repoId = QStringLiteral("updates");
+    package.id = QStringLiteral("package:icecat:x86_64:updates");
     Catalog::Version cand;
     cand.version = QStringLiteral("153.9.0-2.rh1.fc45");
     cand.sourceId = QStringLiteral("updates");
-    rpm.versions.append(cand);
-    icecat.artifacts.append(rpm);
+    package.versions.append(cand);
+    icecat.artifacts.append(package);
     Catalog::Installation inst;
-    inst.kind = Kind::Rpm;
-    inst.artifactKey = rpm.id;
+    inst.kind = Kind::PackageKit;
+    inst.artifactKey = package.id;
     inst.scope = Catalog::Scope::System;
     inst.installedVersion = QStringLiteral("5:153.9.0-2.rh1.fc45");
     icecat.installations.append(inst);
 
-    // identity 2: a genuine update available (candidate EVR-newer)
+    // identity 2: PackageKit-designated update candidate.
     Catalog::AppIdentity upd;
     upd.id = QStringLiteral("org.gimp.gimp");
     upd.quality = Catalog::IdentityQuality::Strong;
@@ -860,11 +989,11 @@ void NavigationTest::detailActionVerbsSurviveEvrEquivalence()
     upd.appstreamCovered = true;
     upd.categories.append(QStringLiteral("Graphics"));
     Catalog::Artifact gimp;
-    gimp.kind = Kind::Rpm;
+    gimp.kind = Kind::PackageKit;
     gimp.pkgName = QStringLiteral("gimp");
     gimp.arch = QStringLiteral("x86_64");
     gimp.repoId = QStringLiteral("updates");
-    gimp.id = QStringLiteral("rpm:gimp:x86_64:updates");
+    gimp.id = QStringLiteral("package:gimp:x86_64:updates");
     Catalog::Version older;
     older.version = QStringLiteral("2.10.0-1.fc45");
     older.sourceId = QStringLiteral("updates");
@@ -873,15 +1002,16 @@ void NavigationTest::detailActionVerbsSurviveEvrEquivalence()
     newer.version = QStringLiteral("3.0.0-1.fc45");
     newer.sourceId = QStringLiteral("updates");
     newer.updateKind = UKind::Stable;
-    gimp.versions.append(newer); // BEFORE the value-copy append below
+    newer.updateCandidate = true;
+    gimp.versions.append(newer);
     upd.artifacts.append(gimp);
     Catalog::Installation ginst;
-    ginst.kind = Kind::Rpm;
+    ginst.kind = Kind::PackageKit;
     ginst.artifactKey = gimp.id;
     ginst.scope = Catalog::Scope::System;
     ginst.installedVersion = QStringLiteral("2.10.0-1.fc45");
     upd.installations.append(ginst);
-    // candidate NEWER than installed (available 3.0.0-1 > 2.10.0-1)
+    // The backend marker makes this candidate actionable.
     ShellHarness catHarness; // own engine: custom catalog store
     catHarness.installCatalogFixture({icecat, upd});
     auto *win = catHarness.loadShell(QSize(1600, 900));
@@ -903,8 +1033,7 @@ void NavigationTest::detailActionVerbsSurviveEvrEquivalence()
     QTRY_COMPARE_WITH_TIMEOUT(catHarness.activeFocusName(),
                               QStringLiteral("appDetailPage.actionRow"), 3000);
 
-    // EVR-equal (epoch-notation difference): the ONLY button is Remove
-    // — the old code produced "Update" here. Focus sits on the row
+    // Without an update marker, the ONLY button is Remove. Focus sits on the row
     // FocusScope; the button is a descendant (window findChildren does not
     // traverse the loader tree — walk from the focused item).
     QQuickItem *btn = nullptr;
@@ -937,7 +1066,7 @@ void NavigationTest::detailActionVerbsSurviveEvrEquivalence()
     QTRY_COMPARE_WITH_TIMEOUT(catHarness.activeFocusName(),
                               QStringLiteral("appDetailPage.actionRow"), 3000);
 
-    // two buttons: Update first, then Remove (Discover parity) — the icecat
+    // Two buttons: Update first, then Remove (Discover parity) — the first
     // page's button was destroyed with its delegates, re-find from focus
     btn = nullptr;
     const auto gimpRowKids = catHarness.activeFocusItem()->findChildren<QQuickItem *>();

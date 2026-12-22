@@ -13,11 +13,19 @@
 #include "appicons.h"
 #include "catalog/assembler.h"
 #include "catalog/catalogstore.h"
+#include "catalog/snapiconfetcher.h"
+#include "catalog/snapstoremodel.h"
+#include "knewstuff/knewstuffconfigmodel.h"
 #include <QQmlContext>
+
+#include <QStandardPaths>
+#include <QTimer>
 
 #include "catalogmodel.h"
 #include "sourcemodel.h"
 #include "transactions/flatpakbridge.h"
+#include "transactions/fwupdbridge.h"
+#include "transactions/snapbridge.h"
 #include "transactions/pkclient.h"
 #include "transactions/transactionstore.h"
 #include "reviews/odrsclient.h"
@@ -64,6 +72,7 @@ int main(int argc, char *argv[])
 
     QGuiApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("softwarecenter"));
+    app.setApplicationDisplayName(QStringLiteral("Bigscreen Discover"));
     app.setOrganizationName(QStringLiteral("org.kde.plasma-bigscreen"));
     app.setDesktopFileName(QStringLiteral("org.kde.plasma.bigscreen.softwarecenter"));
 
@@ -71,6 +80,8 @@ int main(int argc, char *argv[])
     qmlRegisterType<Catalog::CatalogStore>("org.kde.softwarecenter.catalog", 1, 0, "CatalogStore");
     qmlRegisterType<CatalogFilterModel>("org.kde.softwarecenter.catalog", 1, 0, "CatalogFilterModel");
     qmlRegisterType<SourceModel>("org.kde.softwarecenter.catalog", 1, 0, "SourceModel");
+    qmlRegisterType<KNewStuffConfigModel>("org.kde.softwarecenter.knewstuff", 1, 0,
+                                          "KNewStuffConfigModel");
 
     QQmlApplicationEngine engine;
 
@@ -135,19 +146,24 @@ int main(int argc, char *argv[])
     // (docs/M3_PLAN.md). TransactionStore is what QML talks to.
     auto *pkClient = new PkClient(&app);
     auto *flatpakBridge = new FlatpakBridge(&app);
+    auto *snapBridge = new SnapBridge(&app);
+    auto *fwupdBridge = new FwupdBridge(&app);
     auto *transactionStore = new TransactionStore(&app);
     transactionStore->attach(pkClient);
     // M3.3: flatpak half of update discovery + apply (FlatpakTransaction,
     // never PackageKit — Discover's FlatpakBackend rule)
     transactionStore->attachFlatpak(flatpakBridge);
-    // After a successful bulk transaction the rpmdb changed — rebuild the
-    // catalog so the Updates page reflects reality (assemble() is async on
+    // Discover backend parity: snapd and fwupd have their own backends; the
+    // store chains their update checks after PackageKit and Flatpak.
+    transactionStore->attachSnap(snapBridge);
+    transactionStore->attachFwupd(fwupdBridge);
+    // After a successful bulk transaction installed package state changed —
+    // rebuild the catalog so the Updates page reflects reality (assemble() is async on
     // the worker thread; the assembler coalesces concurrent requests).
     QObject::connect(transactionStore, &TransactionStore::updatesApplied,
                      assembler, &Catalog::CatalogAssembler::assemble);
-    // Same after a completed check: refreshCache updates the dnf caches our
-    // rpm-md reader reads — rebuild so the Updates section matches what
-    // PackageKit just saw (Discover re-populates after refresh too).
+    // Same after a completed check: rebuild after PackageKit's refresh/update
+    // query so the Updates section matches the backend's current state.
     QObject::connect(transactionStore, &TransactionStore::checkFinished,
                      assembler, [assembler](bool ok) {
                          if (ok)
@@ -155,6 +171,11 @@ int main(int argc, char *argv[])
                      });
     engine.rootContext()->setContextProperty(QStringLiteral("pkClient"), pkClient);
     engine.rootContext()->setContextProperty(QStringLiteral("flatpakBridge"), flatpakBridge);
+    engine.rootContext()->setContextProperty(QStringLiteral("snapBridge"), snapBridge);
+    engine.rootContext()->setContextProperty(QStringLiteral("fwupdBridge"), fwupdBridge);
+    auto *snapStoreModel = new SnapStoreModel(&app);
+    snapStoreModel->setCatalogStore(catalogStore);
+    engine.rootContext()->setContextProperty(QStringLiteral("snapStoreModel"), snapStoreModel);
     engine.rootContext()->setContextProperty(QStringLiteral("transactionStore"), transactionStore);
 
     // M3.5: ratings + reviews (read-only ODRS; write deferred)
@@ -182,11 +203,31 @@ int main(int argc, char *argv[])
     // provider snapshot is rebuilt on every catalog swap
     auto *iconProvider = new CatalogIconProvider(&engine);
     engine.addImageProvider(QStringLiteral("catalog"), iconProvider);
+    auto rebuildIconIndex = [iconProvider, catalogStore]() {
+        iconProvider->setIconIndex(
+            CatalogIconProvider::indexFromIdentities(catalogStore->identities()));
+    };
     QObject::connect(catalogStore, &Catalog::CatalogStore::catalogReloaded, &app,
-                     [iconProvider, catalogStore]() {
-                         iconProvider->setIconIndex(
-                             CatalogIconProvider::indexFromIdentities(
-                                 catalogStore->identities()));
+                     rebuildIconIndex);
+
+    // Snap icons: download snapd icon URLs into the disk cache and record
+    // them as identity icon files. Each landed icon refreshes the provider
+    // snapshot once, then a single coalesced revision bump makes existing
+    // cards re-request (the index must be in place before the bump rebinds
+    // image URLs).
+    auto *snapIcons = new Catalog::SnapIconFetcher(&app);
+    snapIcons->setStore(catalogStore);
+    snapIcons->setCacheDir(
+        QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
+        + QStringLiteral("/snap-icons"));
+    auto *iconRefreshTimer = new QTimer(&app);
+    iconRefreshTimer->setSingleShot(true);
+    QObject::connect(snapIcons, &Catalog::SnapIconFetcher::identityIconChanged,
+                     iconRefreshTimer, qOverload<>(&QTimer::start));
+    QObject::connect(iconRefreshTimer, &QTimer::timeout, &app,
+                     [rebuildIconIndex, catalogStore]() {
+                         rebuildIconIndex();
+                         catalogStore->bumpRevision();
                      });
 
     assembler->assemble();

@@ -1,14 +1,10 @@
 /*
-    SPDX-FileCopyrightText: 2026 Plasma Bigscreen Software Center contributors
     SPDX-License-Identifier: GPL-3.0-or-later
 
-    M1.1: SourceModel enable/disable — the QML/model layer is tested with an
-    injectable toggle backend (never touches real repositories or remotes;
-    the real backends are thin libflatpak/DBus wrappers kept out of scope
-    for unit tests).
+    SourceModel toggle tests use explicit fixture rows and an injected backend;
+    no real repositories or remotes are touched.
 */
 
-#include <QEventLoop>
 #include <QSignalSpy>
 #include <QTest>
 
@@ -25,19 +21,23 @@ private Q_SLOTS:
     void noOpWhenStateAlreadyMatches();
 
 private:
-    static QSignalSpy *finishedSpy(SourceModel *model)
+    static void addSource(SourceModel &model)
     {
-        auto *spy = new QSignalSpy(model, &SourceModel::sourceToggleFinished);
-        return spy; // parent-less; test keeps ownership via QScopedPointer in cases
+        SourceModel::Row row;
+        row.id = QStringLiteral("packagekit:fixture");
+        row.backendId = QStringLiteral("fixture");
+        row.name = QStringLiteral("Fixture native source");
+        row.kind = SourceModel::Kind::PackageKitRepo;
+        row.enabled = true;
+        model.setRowsForTesting({row});
     }
 };
 
 void SourceToggleTest::toggleUpdatesRowAndEmitsFinished()
 {
     SourceModel model;
-    QVERIFY(model.rowCount() > 0);
+    addSource(model);
 
-    // inject a fake backend: always succeeds
     int calls = 0;
     QString calledId;
     bool calledEnabled = true;
@@ -49,44 +49,35 @@ void SourceToggleTest::toggleUpdatesRowAndEmitsFinished()
     });
 
     QSignalSpy spy(&model, &SourceModel::sourceToggleFinished);
-    const QModelIndex idx = model.index(0);
-    const QString id = idx.data(SourceModel::IdRole).toString();
-    const bool wasEnabled = idx.data(SourceModel::EnabledRole).toBool();
-
-    model.setSourceEnabled(id, !wasEnabled);
+    const QString id = model.index(0).data(SourceModel::IdRole).toString();
+    model.setSourceEnabled(id, false);
     QVERIFY(spy.wait(2000));
 
     QCOMPARE(calls, 1);
     QCOMPARE(calledId, id);
-    QCOMPARE(calledEnabled, !wasEnabled);
-
-    // row flipped in-place
-    QCOMPARE(model.index(0).data(SourceModel::EnabledRole).toBool(), !wasEnabled);
-    // exactly one finished signal: ok, empty error, id, requested state
+    QCOMPARE(calledEnabled, false);
+    QCOMPARE(model.index(0).data(SourceModel::EnabledRole).toBool(), false);
     QCOMPARE(spy.count(), 1);
     QCOMPARE(spy.at(0).at(0).toBool(), true);
     QVERIFY(spy.at(0).at(1).toString().isEmpty());
     QCOMPARE(spy.at(0).at(2).toString(), id);
-    QCOMPARE(spy.at(0).at(3).toBool(), !wasEnabled);
+    QCOMPARE(spy.at(0).at(3).toBool(), false);
 }
 
 void SourceToggleTest::toggleFailureKeepsRowAndReportsError()
 {
     SourceModel model;
+    addSource(model);
     model.setToggleFunction([](const SourceModel::Row &, bool) {
         return SourceModel::ToggleResult{false, QStringLiteral("backend said no")};
     });
 
     QSignalSpy spy(&model, &SourceModel::sourceToggleFinished);
-    const QModelIndex idx = model.index(0);
-    const QString id = idx.data(SourceModel::IdRole).toString();
-    const bool wasEnabled = idx.data(SourceModel::EnabledRole).toBool();
-
-    model.setSourceEnabled(id, !wasEnabled);
+    const QString id = model.index(0).data(SourceModel::IdRole).toString();
+    model.setSourceEnabled(id, false);
     QVERIFY(spy.wait(2000));
 
-    // row state unchanged on failure
-    QCOMPARE(model.index(0).data(SourceModel::EnabledRole).toBool(), wasEnabled);
+    QCOMPARE(model.index(0).data(SourceModel::EnabledRole).toBool(), true);
     QCOMPARE(spy.at(0).at(0).toBool(), false);
     QCOMPARE(spy.at(0).at(1).toString(), QStringLiteral("backend said no"));
 }
@@ -94,11 +85,10 @@ void SourceToggleTest::toggleFailureKeepsRowAndReportsError()
 void SourceToggleTest::unknownSourceReportsError()
 {
     SourceModel model;
+    addSource(model);
     QSignalSpy spy(&model, &SourceModel::sourceToggleFinished);
 
     model.setSourceEnabled(QStringLiteral("no.such.source"), false);
-    // synchronous error path: no wait needed, but allow the loop to settle
-    QVERIFY(spy.count() == 1 || spy.wait(2000));
 
     QCOMPARE(spy.count(), 1);
     QCOMPARE(spy.at(0).at(0).toBool(), false);
@@ -108,6 +98,7 @@ void SourceToggleTest::unknownSourceReportsError()
 void SourceToggleTest::noOpWhenStateAlreadyMatches()
 {
     SourceModel model;
+    addSource(model);
     int calls = 0;
     model.setToggleFunction([&](const SourceModel::Row &, bool) {
         ++calls;
@@ -115,12 +106,9 @@ void SourceToggleTest::noOpWhenStateAlreadyMatches()
     });
 
     QSignalSpy spy(&model, &SourceModel::sourceToggleFinished);
-    const bool enabled = model.index(0).data(SourceModel::EnabledRole).toBool();
+    model.setSourceEnabled(model.index(0).data(SourceModel::IdRole).toString(), true);
 
-    model.setSourceEnabled(model.index(0).data(SourceModel::IdRole).toString(), enabled);
-    QVERIFY(spy.count() == 1 || spy.wait(2000));
-
-    QCOMPARE(calls, 0); // backend never contacted
+    QCOMPARE(calls, 0);
     QCOMPARE(spy.count(), 1);
     QCOMPARE(spy.at(0).at(0).toBool(), true);
 }

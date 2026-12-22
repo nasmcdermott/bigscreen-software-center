@@ -137,6 +137,7 @@ PageBase {
                 description: model.description,
                 license: model.projectLicense,
                 homepage: model.homepageUrl,
+                screenshots: model.screenshots,
                 artifacts: model.artifacts
             })
             onMoveFocus: (dx, dy) => page.navigate(index, 0, dx, dy)

@@ -13,7 +13,7 @@ Window {
     width: 1600
     height: 900
     visible: true
-    title: "Software Center"
+    title: "Bigscreen Discover"
     color: Kirigami.Theme.backgroundColor
 
     // Frameless fullscreen look only when running inside the Bigscreen shell;

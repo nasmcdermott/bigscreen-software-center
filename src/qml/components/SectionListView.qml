@@ -56,8 +56,6 @@ ListView {
             return;
         currentIndex = idx;
         positionViewAtIndex(idx, ListView.Contain);
-        console.warn("SANCHOR focusIndex idx=", idx, "count=", count,
-            "currentItem=", currentItem !== null ? currentItem.objectName : "null");
         if (currentItem) {
             // synchronous when the delegate already exists (focusInitial and
             // the navigation tests rely on immediate focus)

@@ -50,8 +50,9 @@ public:
         SourceOriginRole,
         PackageDataRole,
         BranchRole,
-        InstalledVersionRole, // highest installation of THIS artifact
+        InstalledVersionRole, // an installed version of THIS artifact
         AvailableVersionRole,
+        UpdateCandidateRole,
         UpdateKindRole,
     };
     Q_ENUM(Roles)
@@ -65,18 +66,8 @@ public:
     // after a remove/uninstall flipped the install state (found live: the
     // header kept "Installed" while the action row already said "Install")
     Q_PROPERTY(bool hasInstalled READ hasInstalledArtifact NOTIFY hasInstalledChanged)
-    // identity-level stale-metadata note, recomputed on every reset so the
-    // detail page's note cannot outlive the install state that produced it
-    Q_PROPERTY(QString metadataNote READ metadataNote NOTIFY metadataNoteChanged)
-
     Q_INVOKABLE bool hasInstalledArtifact() const;
-    QString metadataNote() const { return m_metadataNote; }
 
-    // EVR comparison for QML action decisions (the detail page must not
-    // string-compare versions: "5:153.9.0-2" != "153.9.0-2" as text but is
-    // the SAME version by EVR — the IceCat "Remove" button turned into a
-    // no-op "Update" through string inequality)
-    Q_INVOKABLE static int compareVersionStrings(const QString &a, const QString &b);
     // role payload of one artifact row for QML action-list building
     // (required-property delegates cannot iterate a QAIM model from JS)
     Q_INVOKABLE QVariantMap artifactAt(int row) const;
@@ -91,12 +82,10 @@ public:
 
 Q_SIGNALS:
     void hasInstalledChanged();
-    void metadataNoteChanged();
 
 private:
     QVector<Catalog::Artifact> m_artifacts;
     QVector<Catalog::Installation> m_installations;
-    QString m_metadataNote;
 };
 
 class InstallationsSubModel : public QAbstractListModel
@@ -159,10 +148,10 @@ public:
         AvailableVersionRole,
         UpdateKindRole,
         UpdateKindsRole,
-        MetadataNoteRole, // §7: "installed newer than repository metadata" note
         DescriptionRole,  // M2 task 1 metadata (full AppStream description)
         ProjectLicenseRole,
         HomepageUrlRole,
+        ScreenshotsRole,  // remote media pairs (detail page, Discover parity)
         CategoryRole,
         CategoriesRole,
         AmbiguousCountRole, // artifact count of the identity (repurposed)
@@ -246,6 +235,12 @@ private:
     Catalog::CatalogStore *m_store = nullptr;
     Section m_section = Section::Discover;
     QVector<QString> m_rowIds; // identity ids in stable store order
+    // case-folded id -> row; lookup index for rowForIdentityId's tolerant
+    // matching (ODRS/AppStream ids differ in case and .desktop suffix).
+    // Rows shift on removal, so the index is rebuilt there (removals are
+    // rare; the folded fallback previously rescanned all rows per miss).
+    QHash<QString, int> m_rowByFoldedId;
+    void rebuildFoldedIndex();
     QHash<QString, ArtifactsSubModel *> m_artifactsSubModels;
     QHash<QString, InstallationsSubModel *> m_installationsSubModels;
 };

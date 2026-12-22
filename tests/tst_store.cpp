@@ -26,11 +26,11 @@ Artifact makeRpmArtifact(const QString &pkg, const QString &arch, const QString 
                          const QString &version)
 {
     Artifact a;
-    a.kind = ArtifactKind::Rpm;
+    a.kind = ArtifactKind::PackageKit;
     a.pkgName = pkg;
     a.arch = arch;
     a.repoId = repo;
-    a.id = QStringLiteral("rpm:%1:%2:%3").arg(pkg, arch, repo);
+    a.id = QStringLiteral("package:%1:%2:%3").arg(pkg, arch, repo);
     Version v;
     v.version = version;
     v.sourceId = repo;
@@ -97,6 +97,7 @@ private Q_SLOTS:
     void removeEmitsIdentityRemoved();
     void stableInsertionOrder();
     void swapCatalogDiffs();
+    void bumpRevisionBumpsAndEmits();
     void oneIdentityMultipleArtifactsAndInstallations();
     void derivedFacts();
 };
@@ -174,8 +175,8 @@ void StoreTest::installationChangeEmitsOnlyInstallationsChanged()
     store.addOrUpdateIdentity(ai);
     spy.clear();
 
-    ai.installations.append(makeInstallation(ArtifactKind::Rpm,
-                                             QStringLiteral("rpm:appone:x86_64:fedora"),
+    ai.installations.append(makeInstallation(ArtifactKind::PackageKit,
+                                             QStringLiteral("package:appone:x86_64:fedora"),
                                              Scope::System, QStringLiteral("1.0")));
     QVERIFY(store.addOrUpdateIdentity(ai));
     QCOMPARE(spy.installationsChanged, QStringList{QStringLiteral("c1")});
@@ -213,6 +214,22 @@ void StoreTest::stableInsertionOrder()
     QCOMPARE(order, (QStringList{QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("c")}));
 }
 
+void StoreTest::bumpRevisionBumpsAndEmits()
+{
+    CatalogStore store;
+    store.addOrUpdateIdentity(makeIdentity(QStringLiteral("c1"), QStringLiteral("App One"),
+                                           QStringLiteral("Sum")));
+    const int before = store.revision();
+    int emitted = 0;
+    QMetaObject::Connection c = connect(&store, &CatalogStore::revisionChanged,
+                                        [&emitted]() { ++emitted; });
+    store.bumpRevision();
+    store.bumpRevision();
+    disconnect(c);
+    QCOMPARE(emitted, 2);
+    QCOMPARE(store.revision(), before + 2);
+}
+
 void StoreTest::swapCatalogDiffs()
 {
     CatalogStore store;
@@ -243,7 +260,7 @@ void StoreTest::oneIdentityMultipleArtifactsAndInstallations()
     CatalogStore store;
     auto ai = makeIdentity(QStringLiteral("firefox"), QStringLiteral("Firefox"), QStringLiteral("Browser"));
 
-    // two RPM candidates from different repos + one Flatpak artifact
+    // two PackageKit candidates from different repos + one Flatpak artifact
     ai.artifacts.append(makeRpmArtifact(QStringLiteral("firefox"), QStringLiteral("x86_64"),
                                         QStringLiteral("fedora"), QStringLiteral("148.0")));
     ai.artifacts.append(makeRpmArtifact(QStringLiteral("firefox"), QStringLiteral("x86_64"),
@@ -257,8 +274,8 @@ void StoreTest::oneIdentityMultipleArtifactsAndInstallations()
     ai.artifacts.append(flat);
 
     // the same Flatpak artifact installed in BOTH scopes
-    ai.installations.append(makeInstallation(ArtifactKind::Rpm,
-                                             QStringLiteral("rpm:firefox:x86_64:fedora"),
+    ai.installations.append(makeInstallation(ArtifactKind::PackageKit,
+                                             QStringLiteral("package:firefox:x86_64:fedora"),
                                              Scope::System, QStringLiteral("148.0")));
     ai.installations.append(
         makeInstallation(ArtifactKind::Flatpak,
@@ -287,22 +304,23 @@ void StoreTest::derivedFacts()
     auto ai = makeIdentity(QStringLiteral("c1"), QStringLiteral("App"), {});
     ai.artifacts.append(makeRpmArtifact(QStringLiteral("app"), QStringLiteral("x86_64"),
                                         QStringLiteral("fedora"), QStringLiteral("2.0")));
+    ai.artifacts.first().versions.first().updateCandidate = true;
     QVERIFY(!ai.hasInstallation());
     // candidate without any installation: availability, never an update offer
     QVERIFY(!ai.hasUpdate());
 
-    ai.installations.append(makeInstallation(ArtifactKind::Rpm,
-                                             QStringLiteral("rpm:app:x86_64:fedora"),
+    ai.installations.append(makeInstallation(ArtifactKind::PackageKit,
+                                             QStringLiteral("package:app:x86_64:fedora"),
                                              Scope::System, QStringLiteral("1.0")));
     QVERIFY(ai.hasInstallation());
-    QVERIFY(ai.hasUpdate()); // candidate 2.0 > installed 1.0
+    QVERIFY(ai.hasUpdate()); // backend-marked candidate is actionable
 
-    // installed == candidate, not an update
+    // Version syntax/ordering is opaque; the backend flag remains authoritative.
     ai.installations.first().installedVersion = QStringLiteral("2.0");
-    QVERIFY(!ai.hasUpdate());
-
-    // stale-pool case: installed NEWER than candidate -> still not an update
+    QVERIFY(ai.hasUpdate());
     ai.installations.first().installedVersion = QStringLiteral("3.0");
+    QVERIFY(ai.hasUpdate());
+    ai.artifacts.first().versions.first().updateCandidate = false;
     QVERIFY(!ai.hasUpdate());
 
     // uninstalled second artifact must not create an update offer

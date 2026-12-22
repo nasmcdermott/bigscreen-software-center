@@ -203,6 +203,7 @@ PageBase {
                             description: cardRoot.model.description,
                             license: cardRoot.model.projectLicense,
                             homepage: cardRoot.model.homepageUrl,
+                            screenshots: cardRoot.model.screenshots,
                             artifacts: cardRoot.model.artifacts
                         })
                         onMoveFocus: (dx, dy) => categoryGrid.navigate(dx, dy)

@@ -7,3 +7,6 @@ Testing/
 # tool scratch output
 sctake-screenshot/
 *.log
+
+# scratch build directory
+build-sidebar/

@@ -151,8 +151,14 @@ FocusScope {
             }
             return;
         }
-        // the focused row was removed: nearest surviving item (D2)
-        const row = Math.min(focusedAnchorRow, r.length - 1);
+        // the focused row was removed: prefer its stable backend identity,
+        // then fall back to the nearest surviving position (D2).
+        let row = Math.min(focusedAnchorRow, r.length - 1);
+        if (focusedAnchorId.length > 0) {
+            const identityRow = r.findIndex((item) => item && item.anchorId === focusedAnchorId);
+            if (identityRow >= 0)
+                row = identityRow;
+        }
         focusedAnchorId = "";
         focusedAnchorRow = -1;
         rowHasFocus = false;

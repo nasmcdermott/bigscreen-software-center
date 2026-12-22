@@ -114,6 +114,11 @@ PageBase {
             const f = pageCatalog.identityFields(i);
             if (f.name === undefined || f.name === "" || seen[f.identityId])
                 continue;
+            // The offline fallback is for catalog recommendations, not
+            // arbitrary search-created identities from any backend. Ranked
+            // source-backed picks above remain provider-neutral.
+            if (!f.appstreamCovered)
+                continue;
             // rich metadata first: real icon + description + homepage
             if (f.iconText !== "" && f.description && f.description !== "" && f.homepage && f.homepage !== "") {
                 picks.push(f);

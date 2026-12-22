@@ -18,6 +18,8 @@
 
 #include "../src/appicons.h"
 #include "../src/catalog/catalogstore.h"
+#include "../src/catalog/snapstoremodel.h"
+#include "../src/knewstuff/knewstuffconfigmodel.h"
 #include "../src/catalogmodel.h"
 #include "../src/sourcemodel.h"
 #include "../src/transactions/pkclient.h"
@@ -37,6 +39,19 @@ public:
         qmlRegisterType<CatalogModel>("org.kde.softwarecenter.catalog", 1, 0, "CatalogModel");
         qmlRegisterType<CatalogFilterModel>("org.kde.softwarecenter.catalog", 1, 0, "CatalogFilterModel");
         qmlRegisterType<SourceModel>("org.kde.softwarecenter.catalog", 1, 0, "SourceModel");
+        qmlRegisterType<KNewStuffConfigModel>("org.kde.softwarecenter.knewstuff", 1, 0,
+                                              "KNewStuffConfigModel");
+        snapStoreModel = std::make_unique<SnapStoreModel>(
+            [](const QString &query, QVector<Catalog::InstalledSnapRef> *snaps,
+               QString *, int) {
+                Catalog::InstalledSnapRef snap;
+                snap.name = query.isEmpty() ? QStringLiteral("test-snap") : query.toLower();
+                snap.title = QStringLiteral("Test Snap");
+                snaps->append(snap);
+                return true;
+            });
+        engine->rootContext()->setContextProperty(QStringLiteral("snapStoreModel"),
+                                                  snapStoreModel.get());
         engine->rootContext()->setContextProperty(QStringLiteral("inBigscreenSession"), false);
         uiSettings = std::make_unique<UiSettings>();
         engine->rootContext()->setContextProperty(QStringLiteral("uiSettings"), uiSettings.get());
@@ -104,6 +119,7 @@ public:
     std::unique_ptr<UiSettings> uiSettings;
     std::unique_ptr<TransactionStore> txStore;
     std::unique_ptr<Catalog::CatalogStore> catalogStore;
+    std::unique_ptr<SnapStoreModel> snapStoreModel;
 
     std::unique_ptr<QQmlEngine> engine;
     QScopedPointer<QQuickWindow> window;
@@ -112,13 +128,13 @@ public:
     // main.cpp does (pkClient, transactionStore) so tests can exercise the
     // Updates page's selection UI and action buttons without a daemon. The
     // store is fed through PkClient's public signals only (no daemon calls).
-    void installTransactionFixture(const QStringList &rpmPackageIds)
+    void installTransactionFixture(const QStringList &packageIds)
     {
         txClient = std::make_unique<PkClient>();
         txStore = std::make_unique<TransactionStore>();
         txStore->attach(txClient.get());
         QVariantList ids;
-        for (const QString &id : rpmPackageIds) {
+        for (const QString &id : packageIds) {
             ids.append(id);
         }
         Q_EMIT txClient->updatesResolved(ids);
@@ -152,6 +168,7 @@ public:
     // identities (see tst_navigation discoverRemoveActionRegression)
     void installCatalogFixture(const QVector<Catalog::AppIdentity> &identities)
     {
+        snapStoreModel->setCatalogStore(nullptr);
         catalogStore = std::make_unique<Catalog::CatalogStore>();
         catalogStore->swapCatalog(identities);
         engine->rootContext()->setContextProperty(QStringLiteral("catalogStore"),

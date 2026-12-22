@@ -45,7 +45,8 @@ FocusScope {
         {id: "updates", title: "Updates"},
         {id: "installed", title: "Installed"},
         {id: "sources", title: "Sources"},
-        {id: "settings", title: "Settings"}
+        {id: "settings", title: "Settings"},
+        {id: "newstuff", title: "Community"}
     ]
     property int currentSection: 0
 
@@ -65,6 +66,11 @@ FocusScope {
     Bigscreen.BackHandler.enabled: true
     Bigscreen.BackHandler.onActivated: {
         if (detailLoader.active) {
+            // detail-page-internal back steps (e.g. closing the screenshot
+            // viewer) take priority over closing the page itself
+            const detail = detailLoader.item;
+            if (detail && detail.backStep && detail.backStep())
+                return;
             root.closeDetail();
             return;
         }
@@ -167,6 +173,7 @@ FocusScope {
                 case "installed": return Qt.resolvedUrl("pages/InstalledPage.qml");
                 case "sources": return Qt.resolvedUrl("pages/SourcesPage.qml");
                 case "settings": return Qt.resolvedUrl("pages/SettingsPage.qml");
+                case "newstuff": return Qt.resolvedUrl("pages/NewStuffPage.qml");
                 }
                 return "";
             }

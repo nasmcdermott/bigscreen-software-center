@@ -61,7 +61,7 @@ PageBase {
             width: headerColumn.width
             title: "Sources"
             subtitle: sourceModel.count > 0
-                      ? sourceModel.count + " sources configured (M1.1 parked)"
+                      ? sourceModel.count + " software sources configured"
                       : "Reading sources…"
         }
 
@@ -72,8 +72,7 @@ PageBase {
             // last-refresh time only — version/size sorting does not apply
             sourceFilter: sourceModel
             modes: [
-                { label: "A-Z", name: "Name" },
-                { label: "Refreshed", name: "LastRefresh" }
+                { label: "A-Z", name: "Name" }
             ]
             page: page
         }
@@ -82,8 +81,8 @@ PageBase {
         Text {
             objectName: "sources.errorLine"
             width: headerColumn.width
-            visible: page.lastError.length > 0
-            text: page.lastError
+            visible: page.lastError.length > 0 || sourceModel.loadError.length > 0
+            text: page.lastError.length > 0 ? page.lastError : sourceModel.loadError
             color: Kirigami.Theme.neutralTextColor
             font.pixelSize: Bigscreen.Units.defaultFontPixelSize
             wrapMode: Text.Wrap
@@ -128,15 +127,9 @@ PageBase {
             width: ListView.view.width
 
             title: model.name
-            description: model.kind === SourceModel.Kind.RpmRepo
-                         ? ("RPM repository · "
-                            + (model.appstreamCoverage
-                               ? "package metadata cached"
-                               : "metadata not cached"))
-                         : ("Flatpak remote · "
-                            + (model.appstreamCoverage
-                               ? "AppStream metadata cached"
-                               : "metadata not cached"))
+            description: model.kind === SourceModel.Kind.PackageKitRepo
+                         ? ("Native package source · " + model.scope)
+                         : ("Flatpak remote · " + model.scope)
             originText: model.originUrl
             anchorId: model.id
             badgeText: model.enabled ? "Enabled" : "Disabled"

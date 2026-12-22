@@ -62,6 +62,10 @@ public:
     // Diff-based full-catalog replacement: removals first, then updates,
     // then additions; catalogReloaded() closes the transaction.
     void swapCatalog(const QVector<AppIdentity> &candidate);
+    // Visual cache-buster for granular icon updates (SnapIconFetcher): bumps
+    // the revision so already-created QML cards re-request their image.
+    // Never changes catalog data.
+    void bumpRevision();
 
 Q_SIGNALS:
     void revisionChanged();

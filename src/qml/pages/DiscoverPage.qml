@@ -42,9 +42,8 @@ PageBase {
     }
 
     function focusGrid() {
-        if (grid.count > 0) {
+        if (grid.count > 0)
             grid.focusIndex(0);
-        }
     }
 
     CatalogModel {
@@ -62,6 +61,9 @@ PageBase {
         searchText: searchField.text
         category: chips.currentCategory
     }
+
+    // Snap Store hits are merged into the shared catalog as stable identities;
+    // the ordinary catalog filter/grid/details then handle every source alike.
     // D2 reanchor contract: the virtualized grid plays the listView role
     // (off-screen cards do not exist; PageBase reanchors via the view)
     readonly property var listView: grid
@@ -114,6 +116,10 @@ PageBase {
                 Keys.onLeftPressed: (event) => {
                     page.railLeft();
                     event.accepted = true;
+                }
+                onTextChanged: {
+                    if (typeof snapStoreModel !== "undefined" && snapStoreModel)
+                        snapStoreModel.searchText = text;
                 }
             }
 
@@ -281,6 +287,7 @@ PageBase {
                             description: cardRoot.model.description,
                             license: cardRoot.model.projectLicense,
                             homepage: cardRoot.model.homepageUrl,
+                            screenshots: cardRoot.model.screenshots,
                             artifacts: cardRoot.model.artifacts
                         })
                         onMoveFocus: (dx, dy) => grid.navigate(dx, dy)
@@ -289,11 +296,24 @@ PageBase {
             }
 
             SectionState {
-                state: catalogLoading ? "loading"
-                                      : (resultModel.count === 0 ? "empty" : "data")
-                message: "No results. Try a different search or category."
+                state: catalogLoading
+                       || (resultModel.count === 0 && typeof snapStoreModel !== "undefined"
+                           && snapStoreModel && snapStoreModel.loading)
+                       ? "loading" : (resultModel.count === 0 ? "empty" : "data")
+                message: typeof snapStoreModel !== "undefined" && snapStoreModel
+                         && snapStoreModel.loading && resultModel.count === 0
+                         ? "Searching Snap Store…"
+                         : "No results. Try a different search or category."
             }
+
+            SectionState {
+                visible: typeof snapStoreModel !== "undefined" && snapStoreModel
+                         && snapStoreModel.error.length > 0
+                state: "error"
+                message: typeof snapStoreModel !== "undefined" && snapStoreModel
+                         ? snapStoreModel.error : ""
+            }
+
         }
     }
-
 }

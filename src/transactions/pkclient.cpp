@@ -246,9 +246,9 @@ void PkClient::installPackageIds(const QStringList &packageIds)
                          Transaction::TransactionFlagOnlyTrusted));
 }
 
-void PkClient::resolveThenRemove(const QStringList &rpmNames)
+void PkClient::resolveThenRemove(const QStringList &packageNames)
 {
-    if (rpmNames.isEmpty()) {
+    if (packageNames.isEmpty()) {
         return;
     }
     if (m_usingTestOperations) {
@@ -256,7 +256,7 @@ void PkClient::resolveThenRemove(const QStringList &rpmNames)
             Q_EMIT resolvedForRemoval(QStringList());
             return;
         }
-        m_testOperations.resolveInstalled(rpmNames,
+        m_testOperations.resolveInstalled(packageNames,
             [this](const QStringList &resolved, bool success) {
                 if (success && !resolved.isEmpty()) {
                     Q_EMIT resolvedForRemoval(resolved);
@@ -267,7 +267,7 @@ void PkClient::resolveThenRemove(const QStringList &rpmNames)
             });
         return;
     }
-    auto *t = Daemon::resolve(rpmNames, Transaction::FilterInstalled);
+    auto *t = Daemon::resolve(packageNames, Transaction::FilterInstalled);
     m_resolvePhase = true;
     // startTransaction's cleanup handler must be connected FIRST: the
     // resolve-finished handler below chains removePackageIds(), and

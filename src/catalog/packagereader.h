@@ -12,22 +12,14 @@
 #include <QVector>
 
 /*
-    Read-only Flatpak state enumeration (M1 plan §4.2, §5).
+    Flatpak state enumeration through libflatpak; native package state is
+    queried through PackageKitReader.
 
-    D3 boundary (M1_PLAN.md §5.1) — ALLOWED, and implemented here ONLY:
-      - enumerate installed Flatpak installations (system + user scope),
-        installed refs and locally configured remotes (libflatpak queries
-        that read local state only). Native package enumeration is isolated
-        in PackageKitReader.
+    M3 permits transactions and network planning through platform APIs;
+    this reader uses libflatpak's own installed-ref update query.
 
-    FORBIDDEN and deliberately absent from this file: any metadata refresh
-    or download (flatpak_installation_update_appstream_sync*,
-    fetch_remote_metadata*), any install/update/remove/deploy, any remote or
-    repository configuration change, anything requiring Polkit.
-
-    Threading: the assembler invokes these local Flatpak enumerations on its
-    worker thread. Native PackageKit queries are asynchronous and must run on
-    their owning Qt thread.
+    Threading: the assembler invokes libflatpak enumeration on its worker
+    thread. Native PackageKit queries run on their owning Qt thread.
 
     Failure contract (plan §6.7): on failure the function returns an empty
     set and fills `error` with a human-readable message; the last good
@@ -43,6 +35,8 @@ struct PackageKitPackage {
     QString version;   // PackageKit package-ID version field
     QString packageData; // fourth PackageKit package-ID field; backend-defined
     QString packageId;   // exact PackageKit ID returned by the backend
+    bool updateCandidate = false; // authoritative PackageKit GetUpdates result
+    UpdateKind updateKind = UpdateKind::None;
     qint64 sizeBytes = 0;    // unknown unless the backend exposes it
     qint64 installedAt = 0;  // populated only when available from installed state
 };
@@ -56,8 +50,10 @@ struct InstalledFlatpakRef {
     QString branch;     // e.g. stable
     QString arch;       // e.g. x86_64
     QString version;    // from appdata version metadata; empty if unknown
+    QString updateVersion; // candidate appdata version, if supplied by libflatpak
     QString remote;     // origin remote id
     Scope scope = Scope::System;
+    bool updateCandidate = false; // libflatpak update-query result
     qint64 sizeBytes = 0;   // installed size
     qint64 installedAt = 0; // install timestamp epoch seconds
 };
@@ -66,27 +62,22 @@ struct FlatpakRemoteState {
     QString id;
     QString url;
     bool disabled = false;
-    // locally cached appstream metadata timestamp (seconds since epoch),
-    // read from the local file only; < 0 when not cached
-    qint64 appstreamTimestamp = -1;
+    Scope scope = Scope::System;
 };
 
 // Flatpak installed refs across system AND user installations. Returns
 // false with `error` filled only when an installation cannot be opened at
 // all; per-installation failures are reported through the same error path.
-bool flatpakInstalledRefs(QVector<InstalledFlatpakRef> *out, QString *error);
+bool flatpakInstalledRefs(QVector<InstalledFlatpakRef> *out, QString *error,
+                          QString *updateError = nullptr);
 
 // Locally configured Flatpak remotes (system + user), local state only.
 bool flatpakRemotes(QVector<FlatpakRemoteState> *out, QString *error);
 
-// Persist the enabled/disabled flag of a Flatpak remote. The USER
-// installation is tried first (no privileges, no polkit, no network
-// transaction). With allowSystem the SYSTEM installation is used as a
-// fallback (its flatpak system helper gates the change through polkit).
-// Returns false with `error` filled when the remote cannot be found or the
-// write is rejected.
-bool flatpakSetRemoteEnabled(const QString &remoteId, bool enabled, QString *error,
-                             bool allowSystem = true);
+// Persist the enabled/disabled flag of the specified Flatpak installation's
+// remote through libflatpak. System authorization is delegated to Flatpak's
+// platform helper. Returns false with `error` filled on failure.
+bool flatpakSetRemoteEnabled(const QString &remoteId, bool enabled, QString *error, Scope scope);
 
 } // namespace Catalog
 

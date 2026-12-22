@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=Software Center
+Name=Bigscreen Discover
 GenericName=Application Store
 Comment=Discover, install and update applications on Plasma Bigscreen
 Exec=softwarecenter
-Icon=preferences-desktop-default-applications
+Icon=bigscreen-discover
 Categories=System;
 Keywords=software;store;install;update;apps;
 # Bigscreen launcher conventions: application is launched inside the

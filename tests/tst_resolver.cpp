@@ -52,6 +52,22 @@ InstalledFlatpakRef flatRef(const QString &name, const QString &version,
     return r;
 }
 
+InstalledSnapRef snapRef(const QString &name, const QString &version,
+                         const QString &channel = QStringLiteral("latest/stable"),
+                         bool updateCandidate = false)
+{
+    InstalledSnapRef r;
+    r.name = name;
+    r.title = name;
+    r.version = version;
+    r.channel = channel;
+    r.revision = QStringLiteral("100");
+    r.updateCandidate = updateCandidate;
+    r.updateVersion = updateCandidate ? QStringLiteral("200") : QString();
+    r.updateRevision = updateCandidate ? QStringLiteral("200") : QString();
+    return r;
+}
+
 const AppIdentity *find(const QVector<AppIdentity> &v, const QString &id)
 {
     for (const AppIdentity &ai : v)
@@ -73,14 +89,95 @@ private Q_SLOTS:
     void packageWithoutComponentIsWeak();
     void flatpakRefMergesWithRpmArtifact();
     void flatpakRefWithoutComponentIsWeak();
+    void flatpakUpdateCandidatePropagatesToArtifact();
     void releaseCandidateProducesUpdateOnlyWhenNewer();
     void multiArchProducesDistinctArtifacts();
     void ambiguityNeverMerges();
     void componentMetadataPropagatesToIdentity();
+    void snapClaimedByComponentMergesIntoStrongIdentity();
+    void snapWithoutComponentIsWeakSnapIdentity();
+    void snapUpdateCandidatePropagatesToArtifact();
+    void snapClaimRecordedAsAvailableInstallSource();
 
 private:
     ResolverIndex idx;
 };
+
+// A snap claimed by a component (AppStream <bundle type="snap">) joins that
+// component's strong identity alongside PackageKit/Flatpak artifacts.
+void ResolverTest::snapClaimedByComponentMergesIntoStrongIdentity()
+{
+    ComponentIndexEntry e = entry(QStringLiteral("org.mozilla.firefox.desktop"),
+                                  QStringLiteral("Firefox"), {QStringLiteral("firefox")});
+    e.snapNames.append(QStringLiteral("firefox"));
+    idx = buildResolverIndex({e});
+    const auto out = resolveCatalogWithSnaps(
+        idx, {pkg(QStringLiteral("firefox"), QStringLiteral("148.0"))},
+        {flatRef(QStringLiteral("org.mozilla.firefox.desktop"), QStringLiteral("148.0.2"))},
+        {snapRef(QStringLiteral("firefox"), QStringLiteral("147.0"))});
+
+    QCOMPARE(out.size(), 1);
+    const AppIdentity &ai = out.first();
+    QCOMPARE(ai.id, QStringLiteral("org.mozilla.firefox.desktop"));
+    QCOMPARE(int(ai.quality), int(IdentityQuality::Strong));
+    QCOMPARE(ai.artifacts.size(), 3); // PackageKit + Flatpak + Snap
+    QCOMPARE(ai.installations.size(), 3);
+    QCOMPARE(ai.artifacts.last().kind, ArtifactKind::Snap);
+    QCOMPARE(ai.artifacts.last().id, QStringLiteral("snap:firefox"));
+    QCOMPARE(ai.artifacts.last().branch, QStringLiteral("latest/stable"));
+}
+
+void ResolverTest::snapWithoutComponentIsWeakSnapIdentity()
+{
+    idx = buildResolverIndex({});
+    const auto out = resolveCatalogWithSnaps(
+        idx, {}, {}, {snapRef(QStringLiteral("some-snap"), QStringLiteral("1.2"))});
+
+    QCOMPARE(out.size(), 1);
+    const AppIdentity &ai = out.first();
+    QCOMPARE(ai.id, QStringLiteral("snap:some-snap"));
+    QCOMPARE(int(ai.quality), int(IdentityQuality::Weak));
+    QCOMPARE(ai.artifacts.first().kind, ArtifactKind::Snap);
+    QCOMPARE(ai.artifacts.first().id, QStringLiteral("snap:some-snap"));
+    QCOMPARE(ai.installations.first().scope, Scope::System);
+    QVERIFY(!ai.appstreamCovered);
+}
+
+// snapd's revision comparison is backend truth: the update marker must
+// propagate to the artifact's versions, never be inferred from version text.
+void ResolverTest::snapUpdateCandidatePropagatesToArtifact()
+{
+    idx = buildResolverIndex({});
+    const auto out = resolveCatalogWithSnaps(
+        idx, {}, {}, {snapRef(QStringLiteral("some-snap"), QStringLiteral("1.0"),
+                              QStringLiteral("latest/stable"), true)});
+
+    const AppIdentity *identity = find(out, QStringLiteral("snap:some-snap"));
+    QVERIFY(identity);
+    QVERIFY(identity->hasUpdate());
+    QCOMPARE(identity->artifacts.first().versions.size(), 1);
+    QCOMPARE(identity->artifacts.first().versions.first().version, QStringLiteral("200"));
+    QVERIFY(identity->artifacts.first().versions.first().updateCandidate);
+}
+
+// Uninstalled components record their snap claims as available install
+// sources; the assembler creates snap:<name> artifacts only after the store
+// confirms the snap.
+void ResolverTest::snapClaimRecordedAsAvailableInstallSource()
+{
+    // metadata-only listing needs a desktop id (resolver rule)
+    ComponentIndexEntry e = entry(QStringLiteral("org.example.app"), QStringLiteral("App"),
+                                  {}, {QStringLiteral("org.example.app.desktop")});
+    e.snapNames.append(QStringLiteral("example-app"));
+    idx = buildResolverIndex({e});
+    const auto out = resolveCatalogWithSnaps(idx, {}, {}, {});
+
+    const AppIdentity *identity = find(out, QStringLiteral("org.example.app"));
+    QVERIFY(identity);
+    QCOMPARE(identity->availableSnapNames,
+        QStringList({QStringLiteral("example-app")}));
+    QVERIFY(!identity->hasSnapArtifact());
+}
 
 void ResolverTest::onePackageOneComponentIsStrong()
 {
@@ -161,7 +258,7 @@ void ResolverTest::packageWithoutComponentIsWeak()
 
 void ResolverTest::flatpakRefMergesWithRpmArtifact()
 {
-    // same component claims an rpm package AND matches the flatpak ref name
+    // same component claims an native package AND matches the flatpak ref name
     idx = buildResolverIndex({entry(QStringLiteral("org.mozilla.firefox.desktop"),
                                     QStringLiteral("Firefox"), {QStringLiteral("firefox")})});
     const auto out = resolveCatalog(
@@ -183,7 +280,7 @@ void ResolverTest::flatpakRefMergesWithRpmArtifact()
          flatRef(QStringLiteral("org.mozilla.firefox.desktop"), QStringLiteral("148.0.2"), QStringLiteral("stable"), Scope::User)});
     QCOMPARE(out2.size(), 1);
     QCOMPARE(out2.first().artifacts.size(), 2);
-    QCOMPARE(out2.first().installations.size(), 3); // rpm + system scope + user scope
+    QCOMPARE(out2.first().installations.size(), 3); // PackageKit + system scope + user scope
 }
 
 void ResolverTest::flatpakRefWithoutComponentIsWeak()
@@ -196,6 +293,21 @@ void ResolverTest::flatpakRefWithoutComponentIsWeak()
     QCOMPARE(int(ai.quality), int(IdentityQuality::Weak));
     QCOMPARE(ai.artifacts.first().kind, ArtifactKind::Flatpak);
     QCOMPARE(ai.installations.first().scope, Scope::System);
+}
+
+void ResolverTest::flatpakUpdateCandidatePropagatesToArtifact()
+{
+    idx = buildResolverIndex({entry(QStringLiteral("org.example.app"), QStringLiteral("App"))});
+    InstalledFlatpakRef ref = flatRef(QStringLiteral("org.example.app"), QStringLiteral("1.0"));
+    ref.updateCandidate = true;
+    ref.updateVersion = QStringLiteral("1.1");
+    const auto out = resolveCatalog(idx, {}, {ref});
+
+    const AppIdentity *identity = find(out, QStringLiteral("org.example.app"));
+    QVERIFY(identity);
+    QVERIFY(identity->hasUpdate());
+    QCOMPARE(identity->artifacts.first().versions.size(), 1);
+    QCOMPARE(identity->artifacts.first().versions.first().version, QStringLiteral("1.1"));
 }
 
 void ResolverTest::releaseCandidateProducesUpdateOnlyWhenNewer()
@@ -251,6 +363,9 @@ void ResolverTest::componentMetadataPropagatesToIdentity()
     e.homepageUrl = QStringLiteral("https://mozilla.org");
     e.iconThemeNames = {QStringLiteral("firefox")};
     e.iconFilePaths = {QStringLiteral("/usr/share/icons/hicolor/128x128/apps/firefox.png")};
+    e.screenshots.append(Catalog::ScreenshotEntry{
+        QStringLiteral("https://assets.example/firefox-thumb.png"),
+        QStringLiteral("https://assets.example/firefox-full.png")});
 
     ResolverIndex index = buildResolverIndex({e});
     const auto apps = resolveCatalog(index, {pkg(QStringLiteral("firefox"), QStringLiteral("147.0"))},
@@ -264,6 +379,11 @@ void ResolverTest::componentMetadataPropagatesToIdentity()
     QCOMPARE(ai->iconThemeNames, QStringList{QStringLiteral("firefox")});
     QCOMPARE(ai->iconFilePaths,
              QStringList{QStringLiteral("/usr/share/icons/hicolor/128x128/apps/firefox.png")});
+    QCOMPARE(ai->screenshots.size(), 1);
+    QCOMPARE(ai->screenshots.first().previewUrl,
+             QStringLiteral("https://assets.example/firefox-thumb.png"));
+    QCOMPARE(ai->screenshots.first().imageUrl,
+             QStringLiteral("https://assets.example/firefox-full.png"));
     QVERIFY(ai->appstreamCovered);
 }
 

@@ -39,7 +39,12 @@ PageBase {
     }
     readonly property int flatpakCount:
         page.txs ? page.txs.flatpakUpdates.length : 0
-    readonly property int totalCount: updatesModel.count + flatpakCount
+    readonly property int snapCount:
+        page.txs ? page.txs.snapUpdates.length : 0
+    readonly property int firmwareCount:
+        page.txs ? page.txs.fwupdUpdates.length : 0
+    // firmware rows are applied per-device, never part of the bulk selection
+    readonly property int totalCount: updatesModel.count + flatpakCount + snapCount
     readonly property int selectedCount:
         page.txs ? page.txs.selectedCount : 0
     // a proper subset checked: show "Update selected" (Discover applies
@@ -49,11 +54,13 @@ PageBase {
         && page.selectedCount > 0 && page.selectedCount < page.totalCount
 
     function focusInitial() {
-        // flatpak rows render above the catalog list (store-driven, from
-        // FlatpakBridge::listUpdates — commit-level updates the version-based
-        // catalog cannot see, e.g. a rebuild with no version bump)
+        // backend rows render above the catalog list (store-driven, from
+        // FlatpakBridge/SnapBridge/FwupdBridge — commit-level updates the
+        // version-based catalog cannot see, e.g. a rebuild with no version bump)
         if (flatpakRepeater.count > 0) {
             flatpakRepeater.itemAt(0).forceActiveFocus();
+        } else if (snapRepeater.count > 0) {
+            snapRepeater.itemAt(0).forceActiveFocus();
         } else if (updatesModel.count > 0) {
             list.focusInitial();
         } else {
@@ -74,9 +81,11 @@ PageBase {
         }
         const idx = list.currentIndex < 0 ? 0 : list.currentIndex;
         if (idx + dy < 0 && dx === 0) {
-            // up past the first row: last flatpak row if present, else the
-            // Check for updates button
-            if (flatpakRepeater.count > 0) {
+            // up past the first row: the last backend row if present, else
+            // the Check for updates button
+            if (snapRepeater.count > 0) {
+                snapRepeater.itemAt(snapRepeater.count - 1).forceActiveFocus();
+            } else if (flatpakRepeater.count > 0) {
                 flatpakRepeater.itemAt(flatpakRepeater.count - 1).forceActiveFocus();
             } else {
                 checkButton.forceActiveFocus();
@@ -86,13 +95,12 @@ PageBase {
         list.navigate(dx, dy);
     }
 
-    // Native package artifacts use "package:<name>:<arch>"; flatpak ids use
+    // PackageKit artifacts use "package:<name>:<arch>"; Flatpak IDs use
     // "flatpak:<remote>:app/<name>/<arch>/<branch>" and key rows by the ref.
-    // The old rpm: fixture form remains accepted during test migration.
     function storeKeyFromArtifactId(artifactId) {
         if (!artifactId)
             return "";
-        if (artifactId.startsWith("package:") || artifactId.startsWith("rpm:")) {
+        if (artifactId.startsWith("package:")) {
             const parts = artifactId.split(":");
             return parts.length > 1 ? parts[1] : "";
         }
@@ -100,6 +108,8 @@ PageBase {
             const idx = artifactId.indexOf(":app/");
             return idx > 0 ? artifactId.substring(idx + 1) : "";
         }
+        if (artifactId.startsWith("snap:"))
+            return artifactId;
         return "";
     }
 
@@ -152,8 +162,9 @@ PageBase {
             title: "Updates"
             subtitle: catalogLoading
                       ? "Reading software catalog…"
-                      : (updatesModel.count + page.flatpakCount > 0
-                         ? (updatesModel.count + page.flatpakCount) + " updates available"
+                      : (updatesModel.count + page.flatpakCount + page.snapCount > 0
+                         ? (updatesModel.count + page.flatpakCount + page.snapCount)
+                           + " updates available"
                          : "Everything up to date")
         }
 
@@ -449,6 +460,184 @@ PageBase {
                         } else if (dy === 1) {
                             if (index + 1 < flatpakRepeater.count) {
                                 flatpakRepeater.itemAt(index + 1).forceActiveFocus();
+                            } else if (snapRepeater.count > 0) {
+                                snapRepeater.itemAt(0).forceActiveFocus();
+                            } else if (updatesModel.count > 0) {
+                                list.focusInitial();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Snap updates (snapd revision-level truth): rows key by
+        // "snap:<name>" — the same key the store uses for rowStates.
+        Column {
+            id: snapColumn
+            width: headerColumn.width
+            spacing: Kirigami.Units.smallSpacing
+            visible: page.snapCount > 0
+
+            Repeater {
+                id: snapRepeater
+                model: page.txs ? page.txs.snapUpdates : 0
+
+                delegate: ListRow {
+                    width: snapColumn.width
+
+                    readonly property var sup: modelData
+                    readonly property string snapKey: "snap:" + sup.name
+                    readonly property var txState:
+                        page.txs ? (page.txs.rowStates[snapKey] || null) : null
+
+                    title: sup.name
+                    description: sup.installedVersion !== ""
+                                 ? "Revision " + sup.installedRevision + " \u2192 "
+                                   + sup.revision + " available"
+                                 : "New revision available"
+                    originText: "Snap Store"
+                    anchorId: snapKey
+                    selectable: true
+                    checked: page.txs && page.txs.selectionInitialized
+                             ? page.txs.selectedKeys[snapKey] === true : true
+                    onSelectionToggled: {
+                        if (page.txs)
+                            page.txs.toggleSelected(snapKey);
+                    }
+                    badgeText: {
+                        if (txState) {
+                            switch (txState.state) {
+                            case "queued": return "Queued";
+                            case "running": return "Updating…";
+                            case "done": return "Updated ✓";
+                            case "failed": return "Failed";
+                            }
+                        }
+                        return "Snap update";
+                    }
+                    badgeColor: {
+                        if (txState) {
+                            switch (txState.state) {
+                            case "done": return Kirigami.Theme.positiveTextColor;
+                            case "failed": return Kirigami.Theme.negativeTextColor;
+                            default: return Kirigami.Theme.neutralTextColor;
+                            }
+                        }
+                        return Kirigami.Theme.neutralTextColor;
+                    }
+
+                    onActiveFocusChanged: {
+                        if (activeFocus)
+                            page.noteNonRowFocus();
+                    }
+                    onActivated: {
+                        if (page.txs)
+                            page.txs.updateSnap(sup.name);
+                    }
+                    onMoveFocus: (dx, dy) => {
+                        if (dx === -1) {
+                            page.railLeft();
+                        } else if (dy === -1) {
+                            if (index === 0) {
+                                if (flatpakRepeater.count > 0)
+                                    flatpakRepeater.itemAt(flatpakRepeater.count - 1)
+                                        .forceActiveFocus();
+                                else if (updateAllButton.visible)
+                                    updateAllButton.forceActiveFocus();
+                                else
+                                    checkButton.forceActiveFocus();
+                            } else {
+                                snapRepeater.itemAt(index - 1).forceActiveFocus();
+                            }
+                        } else if (dy === 1) {
+                            if (index + 1 < snapRepeater.count) {
+                                snapRepeater.itemAt(index + 1).forceActiveFocus();
+                            } else if (updatesModel.count > 0) {
+                                list.focusInitial();
+                            } else if (firmwareRepeater.count > 0) {
+                                firmwareRepeater.itemAt(0).forceActiveFocus();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Firmware updates (fwupd): applied per device, never part of the
+        // bulk selection — applying can reboot the system, so the action is
+        // always one deliberate row activation.
+        Column {
+            id: firmwareColumn
+            width: headerColumn.width
+            spacing: Kirigami.Units.smallSpacing
+            visible: page.firmwareCount > 0
+
+            Repeater {
+                id: firmwareRepeater
+                model: page.txs ? page.txs.fwupdUpdates : 0
+
+                delegate: ListRow {
+                    width: firmwareColumn.width
+
+                    readonly property var fup: modelData
+                    readonly property var txState:
+                        page.txs ? (page.txs.rowStates[fup.deviceId] || null) : null
+
+                    title: fup.deviceName
+                    description: (fup.summary !== "" ? fup.summary + " — " : "")
+                                 + fup.currentVersion + " \u2192 " + fup.updateVersion
+                    originText: "Firmware"
+                    anchorId: fup.deviceId
+                    badgeText: {
+                        if (txState) {
+                            switch (txState.state) {
+                            case "running": return "Applying…";
+                            case "done": return "Applied ✓";
+                            case "failed": return "Failed";
+                            }
+                        }
+                        return "Firmware update";
+                    }
+                    badgeColor: {
+                        if (txState) {
+                            switch (txState.state) {
+                            case "done": return Kirigami.Theme.positiveTextColor;
+                            case "failed": return Kirigami.Theme.negativeTextColor;
+                            default: return Kirigami.Theme.neutralTextColor;
+                            }
+                        }
+                        return Kirigami.Theme.neutralTextColor;
+                    }
+
+                    onActiveFocusChanged: {
+                        if (activeFocus)
+                            page.noteNonRowFocus();
+                    }
+                    onActivated: {
+                        if (page.txs)
+                            page.txs.applyFirmware(fup.deviceId);
+                    }
+                    onMoveFocus: (dx, dy) => {
+                        if (dx === -1) {
+                            page.railLeft();
+                        } else if (dy === -1) {
+                            if (index === 0) {
+                                if (snapRepeater.count > 0) {
+                                    snapRepeater.itemAt(snapRepeater.count - 1)
+                                        .forceActiveFocus();
+                                } else if (flatpakRepeater.count > 0) {
+                                    flatpakRepeater.itemAt(flatpakRepeater.count - 1)
+                                        .forceActiveFocus();
+                                } else if (updatesModel.count > 0) {
+                                    list.focusInitial();
+                                }
+                            } else {
+                                firmwareRepeater.itemAt(index - 1).forceActiveFocus();
+                            }
+                        } else if (dy === 1) {
+                            if (index + 1 < firmwareRepeater.count) {
+                                firmwareRepeater.itemAt(index + 1).forceActiveFocus();
                             } else if (updatesModel.count > 0) {
                                 list.focusInitial();
                             }
@@ -463,8 +652,8 @@ PageBase {
             state: {
                 if (page.txs && page.txs.lastError !== "")
                     return "error";
-                return (updatesModel.count === 0 && page.flatpakCount === 0)
-                       ? "empty" : "data";
+                return (updatesModel.count === 0 && page.flatpakCount === 0
+                        && page.snapCount === 0) ? "empty" : "data";
             }
             message: {
                 if (page.txs && page.txs.lastError !== "") {
@@ -566,6 +755,7 @@ PageBase {
                 description: model.description,
                 license: model.projectLicense,
                 homepage: model.homepageUrl,
+                screenshots: model.screenshots,
                 artifacts: model.artifacts
             })
             onMoveFocus: (dx, dy) => page.navigate(index, 0, dx, dy)
