@@ -119,13 +119,20 @@ void EdgeCasesTest::snapStoreSearchModelKeepsBackendIdentity()
 
     SnapStoreModel model([](const QString &query, QVector<InstalledSnapRef> *out,
                             QString *error, int limit) {
-        Q_UNUSED(error);
+        if (query == QLatin1String("fail")) {
+            out->clear();
+            *error = QStringLiteral("snapd timeout");
+            return false;
+        }
         Q_UNUSED(limit);
         InstalledSnapRef snap;
         snap.name = query.isEmpty() ? QStringLiteral("featured-snap")
                                     : (query == QLatin1String("claimed")
                                            ? QStringLiteral("claimed-snap") : query);
-        snap.title = QStringLiteral("Store result");
+        snap.title = query == QLatin1String("multipass")
+            ? QStringLiteral("Multipass") : QStringLiteral("Store result");
+        snap.summary = query == QLatin1String("multipass")
+            ? QStringLiteral("Instant Ubuntu VMs") : QString();
         out->append(snap);
         return true;
     });
@@ -145,6 +152,29 @@ void EdgeCasesTest::snapStoreSearchModelKeepsBackendIdentity()
     discover.setSource(&catalog);
     discover.setSection(CatalogModel::Section::Discover);
     QCOMPARE(discover.rowCount(), 2); // AppStream + Snap; weak native-package-only stays hidden
+
+    // Reproduce the real-store case: snapd returns name=multipass and
+    // title=Multipass, while AppStream has no component for it. The Snap
+    // search result must enter the same catalog filter and match its title.
+    model.setSearchText(QStringLiteral("multipass"));
+    QTRY_COMPARE_WITH_TIMEOUT(model.data(model.index(0), SnapStoreModel::SnapIdRole).toString(),
+                              QStringLiteral("snap:multipass"), 3000);
+    discover.setSearchText(QStringLiteral("multipass"));
+    QTRY_COMPARE_WITH_TIMEOUT(discover.rowCount(), 1, 3000);
+    QCOMPARE(discover.index(0, 0).data(CatalogModel::IdentityIdRole).toString(),
+             QStringLiteral("snap:multipass"));
+    QCOMPARE(discover.index(0, 0).data(CatalogModel::NameRole).toString(),
+             QStringLiteral("Multipass"));
+
+    // Virtual keyboards commit text with a trailing newline; search must
+    // still match (live bug: every vkb search returned "No results").
+    model.setSearchText(QStringLiteral("multipass\n"));
+    QTRY_COMPARE_WITH_TIMEOUT(model.data(model.index(0), SnapStoreModel::SnapIdRole).toString(),
+                              QStringLiteral("snap:multipass"), 3000);
+    discover.setSearchText(QStringLiteral("multipass\n"));
+    QTRY_COMPARE_WITH_TIMEOUT(discover.rowCount(), 1, 3000);
+
+    discover.setSearchText({});
 
     model.setSearchText(QStringLiteral("editor"));
     QTRY_COMPARE_WITH_TIMEOUT(model.data(model.index(0), SnapStoreModel::SnapIdRole).toString(),
@@ -175,6 +205,14 @@ void EdgeCasesTest::snapStoreSearchModelKeepsBackendIdentity()
     QVERIFY(!store.identity(QStringLiteral("org.example.claimed.desktop"))
                  ->hasSnapArtifact()); // stale search source removed, canonical app remains
     QVERIFY(store.contains(QStringLiteral("snap:editor")));
+
+    // A failed search must not destroy the last good results (live symptom:
+    // one network hiccup turned Discover into "No results" mid-typing).
+    const int countBeforeFailure = model.count();
+    model.setSearchText(QStringLiteral("fail"));
+    QTRY_COMPARE_WITH_TIMEOUT(model.error(), QStringLiteral("snapd timeout"), 3000);
+    QCOMPARE(model.count(), countBeforeFailure);
+    QVERIFY(store.contains(QStringLiteral("snap:other-result")));
 }
 
 // §7 row 1 — no AppStream component

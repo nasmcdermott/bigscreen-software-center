@@ -5,6 +5,7 @@
 
 #include "snapstoremodel.h"
 
+#include <QDebug>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -86,14 +87,15 @@ QHash<int, QByteArray> SnapStoreModel::roleNames() const
 
 void SnapStoreModel::setSearchText(const QString &text)
 {
-    if (m_searchText == text)
+    const QString trimmed = text.trimmed();
+    if (m_searchText == trimmed)
         return;
-    m_searchText = text;
+    m_searchText = trimmed;
     Q_EMIT searchTextChanged();
     const quint64 generation = ++m_generation;
-    QTimer::singleShot(250, this, [this, generation, text]() {
+    QTimer::singleShot(250, this, [this, generation, trimmed]() {
         if (generation == m_generation)
-            startSearch(text, generation);
+            startSearch(trimmed, generation);
     });
 }
 
@@ -291,11 +293,19 @@ void SnapStoreModel::onSearchFinished()
         return;
     }
     setError(result.second);
-    beginResetModel();
-    m_snaps = result.first;
-    endResetModel();
-    Q_EMIT countChanged();
-    mergeSearchResultsIntoCatalog();
+    if (!result.second.isEmpty()) {
+        // A failed query (timeout, network flake) keeps the last good
+        // results visible; the next successful search replaces them.
+        // Wiping here turned Discover into "No results" mid-typing.
+        qWarning() << "Snap store search failed for" << m_searchText
+                   << ':' << result.second;
+    } else {
+        beginResetModel();
+        m_snaps = result.first;
+        endResetModel();
+        Q_EMIT countChanged();
+        mergeSearchResultsIntoCatalog();
+    }
     if (m_hasQueuedSearch) {
         const QString query = m_queuedQuery;
         const quint64 generation = m_queuedGeneration;

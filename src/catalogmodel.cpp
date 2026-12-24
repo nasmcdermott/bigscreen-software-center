@@ -989,9 +989,12 @@ CatalogFilterModel::CatalogFilterModel(QObject *parent)
 
 void CatalogFilterModel::applyPendingSearch()
 {
-    if (m_pendingSearch == m_searchText)
+    // Hard guarantee: input methods (virtual keyboards) can commit text with
+    // trailing newlines; a raw match against committed text finds nothing.
+    const QString applied = m_pendingSearch.trimmed();
+    if (applied == m_searchText)
         return;
-    m_searchText = m_pendingSearch;
+    m_searchText = applied;
     invalidateFilter();
     Q_EMIT searchTextChanged();
     Q_EMIT countChanged();
