@@ -89,7 +89,7 @@ QString SnapIconFetcher::cachePath(const QUrl &url) const
     const QString key = QCryptographicHash::hash(url.toString().toUtf8(),
                                                  QCryptographicHash::Sha256)
                             .toHex();
-    return m_cacheDir + u'/' + key + u".png";
+    return QStringLiteral("%1/%2.png").arg(m_cacheDir, key);
 }
 
 void SnapIconFetcher::maybeFetch(const QString &id)
@@ -108,7 +108,7 @@ void SnapIconFetcher::maybeFetch(const QString &id)
     const QUrl url(identity->snapIconUrl);
     // local file sources (snapd relay paths or a previous download) apply
     // directly — no network
-    if (url.isLocalFile() || identity->snapIconUrl.startsWith(u'/')) {
+    if (url.isLocalFile() || identity->snapIconUrl.startsWith(QLatin1Char('/'))) {
         applyIcon(id, url.isLocalFile() ? url.toLocalFile() : identity->snapIconUrl);
         return;
     }

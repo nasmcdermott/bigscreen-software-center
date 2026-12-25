@@ -9,7 +9,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
-find_package(ECM 6.14 REQUIRED NO_MODULE)
+find_package(ECM 6.13 REQUIRED NO_MODULE)
 set(CMAKE_MODULE_PATH ${ECM_MODULE_PATH})
 
 include(KDEInstallDirs)
@@ -24,7 +24,7 @@ pkg_check_modules(FLATPAK REQUIRED IMPORTED_TARGET flatpak)
 # Discover backend parity: snapd-qt (snap transactions) + libfwupd (firmware)
 find_package(Snapd REQUIRED)
 pkg_check_modules(FWUPD REQUIRED IMPORTED_TARGET fwupd)
-find_package(AppStreamQt 1.1 REQUIRED)
+find_package(AppStreamQt 1.0 REQUIRED)
 find_package(packagekitqt6 1.1 REQUIRED)
 
 set(CMAKE_AUTOMOC_MACRO_NAMES "Q_OBJECT" "Q_GADGET")
