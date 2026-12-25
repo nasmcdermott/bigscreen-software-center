@@ -2,6 +2,7 @@
   <img src="data/artwork/bigscreen-discover-logo.png" alt="Bigscreen Discover" width="66%">
 </a>
 <small>
+
 Not affiliated with the KDE team.</small>
 
 A TV / remote-first software center for Linux running KDE Plasma Bigscreen.
