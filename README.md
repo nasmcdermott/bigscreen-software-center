@@ -1,5 +1,5 @@
 ![Bigscreen Discover](data/artwork/bigscreen-discover-logo.png)
-# *Not affiliated with the KDE team.
+<small>Not affiliated with the KDE team.</small>
 
 A TV / remote-first software center for Linux running KDE Plasma Bigscreen.
 Backends match KDE desktop Discover's coverage: native packages and sources
