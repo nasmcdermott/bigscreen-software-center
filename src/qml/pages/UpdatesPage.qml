@@ -35,7 +35,18 @@ PageBase {
                                    && transactionStore ? transactionStore : null
 
     function rows() {
-        return rowColumn.children.filter((c) => c.objectName === "listRow");
+        // flatpak/snap rows are plain Repeater children; dnf rows are
+        // virtualized and handled through the listView branch in
+        // PageBase.applyReanchor(). The old body referenced a removed
+        // `rowColumn` id, threw a ReferenceError on every re-anchor, and
+        // silently killed focus recovery on this page.
+        const r = flatpakColumn.children
+            .concat(snapColumn.children)
+            .filter((c) => c && c.objectName === "listRow");
+        if (systemGroupRow.visible) {
+            r.push(systemGroupRow);
+        }
+        return r;
     }
     readonly property int flatpakCount:
         page.txs ? page.txs.flatpakUpdates.length : 0
@@ -53,6 +64,10 @@ PageBase {
         page.txs && page.txs.selectionInitialized
         && page.selectedCount > 0 && page.selectedCount < page.totalCount
 
+    // dnf/PackageKit rows collapse behind the "System packages" group row;
+    // Return on it expands the per-package list
+    property bool systemExpanded: false
+
     function focusInitial() {
         // backend rows render above the catalog list (store-driven, from
         // FlatpakBridge/SnapBridge/FwupdBridge — commit-level updates the
@@ -62,7 +77,7 @@ PageBase {
         } else if (snapRepeater.count > 0) {
             snapRepeater.itemAt(0).forceActiveFocus();
         } else if (updatesModel.count > 0) {
-            list.focusInitial();
+            systemGroupRow.forceActiveFocus();
         } else {
             // empty section: the list has nothing to focus, so land on the
             // Check button (else focus snaps back to the rail and the page
@@ -81,15 +96,8 @@ PageBase {
         }
         const idx = list.currentIndex < 0 ? 0 : list.currentIndex;
         if (idx + dy < 0 && dx === 0) {
-            // up past the first row: the last backend row if present, else
-            // the Check for updates button
-            if (snapRepeater.count > 0) {
-                snapRepeater.itemAt(snapRepeater.count - 1).forceActiveFocus();
-            } else if (flatpakRepeater.count > 0) {
-                flatpakRepeater.itemAt(flatpakRepeater.count - 1).forceActiveFocus();
-            } else {
-                checkButton.forceActiveFocus();
-            }
+            // up past the first row: the System packages group row
+            systemGroupRow.forceActiveFocus();
             return;
         }
         list.navigate(dx, dy);
@@ -554,7 +562,7 @@ PageBase {
                             if (index + 1 < snapRepeater.count) {
                                 snapRepeater.itemAt(index + 1).forceActiveFocus();
                             } else if (updatesModel.count > 0) {
-                                list.focusInitial();
+                                systemGroupRow.forceActiveFocus();
                             } else if (firmwareRepeater.count > 0) {
                                 firmwareRepeater.itemAt(0).forceActiveFocus();
                             }
@@ -630,7 +638,7 @@ PageBase {
                                     flatpakRepeater.itemAt(flatpakRepeater.count - 1)
                                         .forceActiveFocus();
                                 } else if (updatesModel.count > 0) {
-                                    list.focusInitial();
+                                    systemGroupRow.forceActiveFocus();
                                 }
                             } else {
                                 firmwareRepeater.itemAt(index - 1).forceActiveFocus();
@@ -639,10 +647,73 @@ PageBase {
                             if (index + 1 < firmwareRepeater.count) {
                                 firmwareRepeater.itemAt(index + 1).forceActiveFocus();
                             } else if (updatesModel.count > 0) {
-                                list.focusInitial();
+                                systemGroupRow.forceActiveFocus();
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // dnf/PackageKit updates collapse behind one "System packages" row:
+        // a hundred package rows would swamp the TV list. Return expands the
+        // per-package list; the checkbox selects/deselects all of them.
+        ListRow {
+            id: systemGroupRow
+            objectName: "updates.systemGroup"
+            width: headerColumn.width
+            visible: updatesModel.count > 0
+            title: qsTr("System packages")
+            description: {
+                if (updatesModel.count === 0)
+                    return "";
+                if (page.txs && page.txs.selectionInitialized
+                        && page.txs.nativeSelectedCount < updatesModel.count)
+                    return page.txs.nativeSelectedCount + " of " + updatesModel.count
+                            + " package updates selected";
+                return updatesModel.count + " package updates";
+            }
+            originText: "PackageKit (dnf)"
+            anchorId: "updates.system-group"
+            badgeText: !page.systemExpanded && updatesModel.count > 0
+                       ? String(updatesModel.count) : ""
+            selectable: true
+            checked: (page.txs && page.txs.selectionInitialized)
+                     ? page.txs.nativeCount > 0
+                       && page.txs.nativeSelectedCount === page.txs.nativeCount
+                     : updatesModel.count > 0
+            onSelectionToggled: {
+                if (page.txs && page.txs.selectionInitialized)
+                    page.txs.setNativeSelection(
+                        page.txs.nativeSelectedCount < page.txs.nativeCount);
+            }
+            onActivated: page.systemExpanded = !page.systemExpanded
+            onActiveFocusChanged: {
+                if (activeFocus)
+                    page.noteNonRowFocus();
+            }
+            onMoveFocus: (dx, dy) => {
+                if (dx === -1) {
+                    page.railLeft();
+                } else if (dy === -1) {
+                    if (firmwareRepeater.count > 0) {
+                        firmwareRepeater.itemAt(firmwareRepeater.count - 1)
+                            .forceActiveFocus();
+                    } else if (snapRepeater.count > 0) {
+                        snapRepeater.itemAt(snapRepeater.count - 1)
+                            .forceActiveFocus();
+                    } else if (flatpakRepeater.count > 0) {
+                        flatpakRepeater.itemAt(flatpakRepeater.count - 1)
+                            .forceActiveFocus();
+                    } else {
+                        checkButton.forceActiveFocus();
+                    }
+                } else if (dy === 1) {
+                    if (page.systemExpanded && updatesModel.count > 0) {
+                        list.focusInitial();
+                    }
+                    // while collapsed the group row is the last focusable
+                    // content row
                 }
             }
         }
@@ -681,7 +752,7 @@ PageBase {
         }
         model: updatesModel
         visible: (page.txs == null || page.txs.lastError === "")
-                 && updatesModel.count > 0
+                 && updatesModel.count > 0 && page.systemExpanded
 
         delegate: ListRow {
             width: ListView.view.width
@@ -689,7 +760,11 @@ PageBase {
             readonly property var txState: page.rowTxState(model.artifactId)
 
             title: model.name
-            description: model.installedVersion + "  →  " + model.availableVersion
+            // weak synthesized rows may lack a known installed version —
+            // show just the available one instead of an empty "→ X"
+            description: model.installedVersion !== ""
+                ? model.installedVersion + "  →  " + model.availableVersion
+                : model.availableVersion
             originText: model.sourceOrigin
             anchorId: model.identityId
             iconIdentityId: model.identityId

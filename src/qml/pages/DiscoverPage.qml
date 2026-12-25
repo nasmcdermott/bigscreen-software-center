@@ -58,7 +58,7 @@ PageBase {
         id: resultModel
         source: pageCatalog
         section: CatalogModel.Section.Discover
-        searchText: searchField.query
+        searchText: searchField.text
         category: chips.currentCategory
     }
 
@@ -94,10 +94,6 @@ PageBase {
                 id: searchField
                 objectName: "discover.search"
 
-                // Virtual keyboards commit text with a trailing newline;
-                // filtering on the raw committed text matched nothing.
-                readonly property string query: text.replace(/[\n\r]/g, "")
-
                 anchors.left: parent.left
                 anchors.right: parent.right
                 placeholderText: "Search applications…"
@@ -122,8 +118,10 @@ PageBase {
                     event.accepted = true;
                 }
                 onTextChanged: {
+                    // Trailing newlines from virtual-keyboard commits are
+                    // trimmed in CatalogFilterModel and SnapStoreModel.
                     if (typeof snapStoreModel !== "undefined" && snapStoreModel)
-                        snapStoreModel.searchText = searchField.query;
+                        snapStoreModel.searchText = text;
                 }
             }
 

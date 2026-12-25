@@ -45,8 +45,8 @@ FocusScope {
         {id: "updates", title: "Updates"},
         {id: "installed", title: "Installed"},
         {id: "sources", title: "Sources"},
+        {id: "newstuff", title: "Community"},
         {id: "settings", title: "Settings"},
-        {id: "newstuff", title: "Community"}
     ]
     property int currentSection: 0
 

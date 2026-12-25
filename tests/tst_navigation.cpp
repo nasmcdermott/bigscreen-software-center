@@ -256,11 +256,11 @@ void NavigationTest::eachSectionHasDeterministicInitialFocus()
         QStringLiteral("featuredBanner"),  // home
         QStringLiteral("categoryTile"),   // categories
         QStringLiteral("discover.search"),
-        QStringLiteral("listRow"),        // updates
+        QStringLiteral("updates.systemGroup"), // updates (grouped native rows)
         QStringLiteral("listRow"),        // installed
         QStringLiteral("listRow"),        // sources
-        QStringLiteral("settings.scaleDown"),
         QStringLiteral("newstuff.config"),
+        QStringLiteral("settings.scaleDown"),
     };
 
     for (int i = 0; i < expectedFirst.size(); ++i) {
@@ -716,7 +716,7 @@ void NavigationTest::newStuffSectionIsRemoteOperable()
 {
     auto *win = harness.loadShell(QSize(1600, 900));
     QVERIFY(win);
-    for (int i = 0; i < 7; ++i)
+    for (int i = 0; i < 6; ++i)
         ShellHarness::press(win, Qt::Key_Down);
     ShellHarness::press(win, Qt::Key_Return);
     QCOMPARE(harness.activeFocusName(), QStringLiteral("newstuff.config"));
@@ -755,14 +755,14 @@ void NavigationTest::newStuffSectionIsRemoteOperable()
     ShellHarness::press(win, Qt::Key_Up);
     QCOMPARE(harness.activeFocusName(), QStringLiteral("newstuff.config"));
     ShellHarness::press(win, Qt::Key_Escape);
-    QCOMPARE(harness.activeFocusName(), QStringLiteral("railDelegate.7"));
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("railDelegate.6"));
 }
 
 void NavigationTest::settingsAdjustmentsAreRemoteOperable()
 {
     auto *win = harness.loadShell(QSize(1600, 900));
     QVERIFY(win);
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 7; ++i) {
         ShellHarness::press(win, Qt::Key_Down);
     }
     ShellHarness::press(win, Qt::Key_Return);
@@ -913,16 +913,23 @@ void NavigationTest::updatesCheckButtonReachable()
         ShellHarness::press(win, Qt::Key_Down);
     }
     ShellHarness::press(win, Qt::Key_Return);
+    // native (dnf) rows collapse behind the "System packages" group row
+    QTRY_COMPARE_WITH_TIMEOUT(harness.activeFocusName(), QStringLiteral("updates.systemGroup"), 2000);
+
+    // Return expands the per-package list underneath the group row
+    ShellHarness::press(win, Qt::Key_Return);
+    ShellHarness::press(win, Qt::Key_Down); // into the list: first row (Kdenlive)
     QTRY_COMPARE_WITH_TIMEOUT(harness.activeFocusName(), QStringLiteral("listRow"), 2000);
 
-    // Rows: Right toggles the selection checkbox (Discover parity)
     ShellHarness::press(win, Qt::Key_Down); // past the first row (Kdenlive) to VLC
     QCOMPARE(harness.activeFocusName(), QStringLiteral("listRow"));
     ShellHarness::press(win, Qt::Key_Right); // uncheck VLC → "Update selected" appears
     QTRY_COMPARE_WITH_TIMEOUT(harness.activeFocusName(), QStringLiteral("listRow"), 2000);
 
-    // Up past the first row lands on the Check for updates button
+    // Up past the top row lands on the group row, then the Check button
     ShellHarness::press(win, Qt::Key_Up);
+    ShellHarness::press(win, Qt::Key_Up);
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("updates.systemGroup"));
     ShellHarness::press(win, Qt::Key_Up);
     QCOMPARE(harness.activeFocusName(), QStringLiteral("updates.checkButton"));
 
@@ -938,9 +945,9 @@ void NavigationTest::updatesCheckButtonReachable()
     ShellHarness::press(win, Qt::Key_Left);
     QCOMPARE(harness.activeFocusName(), QStringLiteral("updates.checkButton"));
 
-    // Down returns to the first row
+    // Down returns to the group row
     ShellHarness::press(win, Qt::Key_Down);
-    QCOMPARE(harness.activeFocusName(), QStringLiteral("listRow"));
+    QCOMPARE(harness.activeFocusName(), QStringLiteral("updates.systemGroup"));
 }
 
 

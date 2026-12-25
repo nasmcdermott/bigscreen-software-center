@@ -27,9 +27,9 @@ FocusScope {
 
     property var model: []
     property int currentIndex: 0
-    readonly property real itemHeight: Kirigami.Units.gridUnit * 6
+    readonly property real itemHeight: Kirigami.Units.gridUnit * 4
     readonly property real itemSpacing: Kirigami.Units.smallSpacing * 2
-    readonly property real verticalPadding: Kirigami.Units.gridUnit * 2
+    readonly property real verticalPadding: Kirigami.Units.gridUnit * 1.5
 
     function ensureVisible(index) {
         const itemTop = verticalPadding + index * (itemHeight + itemSpacing);

@@ -57,6 +57,8 @@ PkClient::PkClient(QObject *parent)
     , m_offlineUpdatesEnabled(offlineUpdatesConfigured())
 {
     Q_ASSERT(m_offline);
+    m_watchdog.setSingleShot(true);
+    connect(&m_watchdog, &QTimer::timeout, this, [this]() { clearStalledTransaction(); });
     connect(m_offline, &Offline::changed, this, [this]() {
         const bool rebootNeeded = m_offline->updateTriggered();
         if (rebootNeeded != m_needsReboot) {
@@ -76,6 +78,8 @@ PkClient::PkClient(TestOperations operations, QObject *parent)
     , m_testOperations(std::move(operations))
     , m_usingTestOperations(true)
 {
+    m_watchdog.setSingleShot(true);
+    connect(&m_watchdog, &QTimer::timeout, this, [this]() { clearStalledTransaction(); });
     // Deliberately do not touch Daemon::global()/Offline in this constructor:
     // tests must run without a PackageKit DBus service.
 }
@@ -117,8 +121,24 @@ void PkClient::refreshOfflineState()
 // One transaction at a time — the Updates UI is a single bulk operation.
 bool PkClient::startTransaction(Transaction *t)
 {
-    if (!t || m_transaction) {
+    if (!t) {
+        qWarning("SCPK startTransaction: daemon returned no transaction");
+        Q_EMIT errorOccurred(static_cast<int>(Transaction::ErrorInternalError),
+                             QStringLiteral("PackageKit could not start the operation"));
+        Q_EMIT finished(false, 0);
+        return false;
+    }
+    if (m_transaction) {
+        // Never silently swallow the request: callers' state machines hang
+        // waiting for a finished() that will never come (live failure:
+        // refreshCache queued forever behind a foreign dnf lock, after which
+        // every Check press was dropped without a trace).
+        qWarning("SCPK startTransaction rejected: another transaction is "
+                 "still active; failing the new one");
         delete t;
+        Q_EMIT errorOccurred(static_cast<int>(Transaction::ErrorInternalError),
+                             QStringLiteral("PackageKit is busy with another operation"));
+        Q_EMIT finished(false, 0);
         return false;
     }
     m_transaction = t;
@@ -135,7 +155,11 @@ bool PkClient::startTransaction(Transaction *t)
     connect(t, &Transaction::errorCode, this, [this](Transaction::Error code, const QString &details) {
         Q_EMIT errorOccurred(static_cast<int>(code), details);
     });
-    connect(t, &Transaction::finished, this, [this, resolvePhase](Transaction::Exit exit, uint runtime) {
+    connect(t, &Transaction::finished, this, [this, t, resolvePhase](Transaction::Exit exit, uint runtime) {
+        if (m_transaction != t) {
+            return; // the watchdog already cleared this stall; ignore the late report
+        }
+        m_watchdog.stop();
         const bool ok = exit == Transaction::ExitSuccess;
         m_transaction = nullptr;
         Q_EMIT busyChanged(false);
@@ -148,7 +172,30 @@ bool PkClient::startTransaction(Transaction *t)
             refreshOfflineState();
         }
     });
+    // Force the slot free when the daemon never reports back at all.
+    m_watchdog.start(m_transactionTimeoutMs);
     return true;
+}
+
+void PkClient::clearStalledTransaction()
+{
+    m_watchdog.stop();
+    if (!m_transaction) {
+        return;
+    }
+    qWarning("SCPK transaction produced no result within %dms; cancelling "
+             "and releasing the slot", m_transactionTimeoutMs);
+    m_transaction->cancel();
+    m_transaction = nullptr;
+    Q_EMIT busyChanged(false);
+    Q_EMIT errorOccurred(static_cast<int>(Transaction::ErrorInternalError),
+                         QStringLiteral("PackageKit operation timed out"));
+    Q_EMIT finished(false, 0);
+}
+
+void PkClient::setTransactionTimeoutMs(int ms)
+{
+    m_transactionTimeoutMs = ms;
 }
 
 void PkClient::refreshCache()

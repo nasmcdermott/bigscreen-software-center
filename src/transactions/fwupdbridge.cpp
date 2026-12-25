@@ -31,35 +31,6 @@ struct PtrArrayGuard {
 };
 using ClientGuard = std::unique_ptr<FwupdClient, void (*)(FwupdClient *)>;
 
-// One GMainLoop spun per operation on the worker thread; the async callback
-// records the result and quits the loop.
-struct SyncContext {
-    GMainLoop *loop = nullptr;
-    GPtrArray *result = nullptr; // owned
-    GError *err = nullptr;
-    bool done = false;
-
-    ~SyncContext()
-    {
-        if (loop)
-            g_main_loop_unref(loop);
-        if (err)
-            g_error_free(err);
-        if (result)
-            g_ptr_array_unref(result);
-    }
-    QString message() const
-    {
-        return err ? QString::fromUtf8(err->message) : QString();
-    }
-};
-
-void quitLoop(GObject *, GAsyncResult *, gpointer user)
-{
-    auto *ctx = static_cast<SyncContext *>(user);
-    if (ctx->loop && g_main_loop_is_running(ctx->loop))
-        g_main_loop_quit(ctx->loop);
-}
 } // namespace
 
 // Lives on the worker thread; drives the fwupd operations.
@@ -69,50 +40,40 @@ class FwupdBridge::Worker : public QObject
 public:
     explicit Worker() = default;
 
+    // One client per worker, created here and never finalized:
+    // fwupd_client_finalize tears down a GLib main context that can still
+    // be locked from an idle callback (live SIGABRT in g_mutex_clear).
+    // fwupdmgr keeps its client for the process lifetime for the same
+    // reason; this thread ends with the process.
+    FwupdClient *ensureClient()
+    {
+        if (!m_client) {
+            m_client = fwupd_client_new();
+        }
+        return m_client;
+    }
+
     void runListUpdates()
     {
         QVariantList out;
-        SyncContext ctx;
-        ClientGuard client(fwupd_client_new(), [](FwupdClient *c) { g_object_unref(c); });
+        FwupdClient *client = ensureClient();
 
-        fwupd_client_connect_async(client.get(), nullptr,
-            [](GObject *src, GAsyncResult *res, gpointer user) {
-                auto *c = FWUPD_CLIENT(src);
-                auto *p = static_cast<SyncContext *>(user);
-                fwupd_client_connect_finish(c, res, &p->err);
-                quitLoop(src, res, user);
-            }, &ctx);
-        g_main_loop_run(ctx.loop = g_main_loop_new(nullptr, TRUE));
-        if (ctx.err) {
-            const QString message = ctx.message();
-            g_main_loop_unref(ctx.loop);
-            ctx.loop = nullptr;
-            Q_EMIT updatesDone(out, message);
+        // SYNC libfwupd calls: GLib's *_sync wrappers push their own
+        // thread-default main context, which plain QThreads (Qt GLib
+        // dispatcher) do not iterate — the previous async+g_main_loop_run
+        // pattern scheduled the completion callback on a context nobody
+        // ran, wedging the whole Updates check chain after the snap leg.
+        if (!fwupd_client_connect(client, nullptr, nullptr)) {
+            Q_EMIT updatesDone(out, QStringLiteral("fwupd connection failed"));
             return;
         }
-        g_main_loop_unref(ctx.loop);
-        ctx.loop = nullptr;
 
         // enumerate devices; each device with upgrades gets one query
-        SyncContext devCtx;
-        fwupd_client_get_devices_async(client.get(), nullptr,
-            [](GObject *src, GAsyncResult *res, gpointer user) {
-                auto *c = FWUPD_CLIENT(src);
-                auto *p = static_cast<SyncContext *>(user);
-                p->result = fwupd_client_get_devices_finish(c, res, &p->err);
-                quitLoop(src, res, user);
-            }, &devCtx);
-        g_main_loop_run(devCtx.loop = g_main_loop_new(nullptr, TRUE));
-        g_main_loop_unref(devCtx.loop);
-        devCtx.loop = nullptr;
-        if (devCtx.err || !devCtx.result) {
-            const QString message = devCtx.message();
-            Q_EMIT updatesDone(out, message);
+        GPtrArray *devices = fwupd_client_get_devices(client, nullptr, nullptr);
+        if (!devices) {
+            Q_EMIT updatesDone(out, QStringLiteral("fwupd device enumeration failed"));
             return;
         }
-
-        GPtrArray *devices = devCtx.result;
-        devCtx.result = nullptr; // transferred to devices below
         std::unique_ptr<GPtrArray, PtrArrayGuard> deviceGuard(devices);
         for (uint i = 0; i < devices->len; ++i) {
             auto *device = static_cast<FwupdDevice *>(g_ptr_array_index(devices, i));
@@ -120,25 +81,19 @@ public:
             if (deviceId.isEmpty())
                 continue;
 
-            SyncContext upCtx;
-            fwupd_client_get_upgrades_async(client.get(), deviceId.toUtf8().constData(),
-                nullptr,
-                [](GObject *src, GAsyncResult *res, gpointer user) {
-                    auto *c = FWUPD_CLIENT(src);
-                    auto *p = static_cast<SyncContext *>(user);
-                    p->result = fwupd_client_get_upgrades_finish(FWUPD_CLIENT(src), res, &p->err);
-                    quitLoop(src, res, user);
-                }, &upCtx);
-            g_main_loop_run(upCtx.loop = g_main_loop_new(nullptr, TRUE));
-            g_main_loop_unref(upCtx.loop);
-            upCtx.loop = nullptr;
-            if (upCtx.err || !upCtx.result || upCtx.result ? upCtx.result->len : 0 == 0)
+            GError *upErr = nullptr;
+            GPtrArray *upgrades = fwupd_client_get_upgrades(
+                client, deviceId.toUtf8().constData(), nullptr, &upErr);
+            if (upErr)
+                g_error_free(upErr);
+            if (!upgrades || upgrades->len == 0)
                 continue; // device has no updates: not a row
+            std::unique_ptr<GPtrArray, PtrArrayGuard> upgradeGuard(upgrades);
 
             // one row per update device; the default release carries the
             // new version
-            for (uint j = 0; upCtx.result && j < upCtx.result->len; ++j) {
-                auto *upd = static_cast<FwupdDevice *>(g_ptr_array_index(upCtx.result, j));
+            for (uint j = 0; j < upgrades->len; ++j) {
+                auto *upd = static_cast<FwupdDevice *>(g_ptr_array_index(upgrades, j));
                 const QString updId = QString::fromUtf8(fwupd_device_get_id(upd));
                 FwupdRelease *release = fwupd_device_get_release_default(upd);
                 QVariantMap m;
@@ -162,43 +117,25 @@ public:
 
     void runInstall(const QString &deviceId)
     {
-        SyncContext ctx;
-        ClientGuard client(fwupd_client_new(), [](FwupdClient *c) { g_object_unref(c); });
-        fwupd_client_connect_async(client.get(), nullptr,
-            [](GObject *src, GAsyncResult *res, gpointer user) {
-                auto *c = FWUPD_CLIENT(src);
-                auto *p = static_cast<SyncContext *>(user);
-                fwupd_client_connect_finish(c, res, &p->err);
-                quitLoop(src, res, user);
-            }, &ctx);
-        g_main_loop_run(ctx.loop = g_main_loop_new(nullptr, TRUE));
-        g_main_loop_unref(ctx.loop);
-        ctx.loop = nullptr;
-        if (ctx.err) {
-            Q_EMIT installDone(deviceId, false, ctx.message());
+        FwupdClient *client = ensureClient();
+        // sync API — see runListUpdates for the rationale
+        if (!fwupd_client_connect(client, nullptr, nullptr)) {
+            Q_EMIT installDone(deviceId, false, QStringLiteral("fwupd connection failed"));
             return;
         }
         const QByteArray idUtf8 = deviceId.toUtf8();
         // fwupd resolves the update payload for the device itself; passing
         // no filename installs the device's default update release.
-        fwupd_client_install_async(client.get(), idUtf8.constData(), nullptr,
-            FWUPD_INSTALL_FLAG_NONE, nullptr,
-            [](GObject *src, GAsyncResult *res, gpointer user) {
-                auto *c = FWUPD_CLIENT(src);
-                auto *p = static_cast<SyncContext *>(user);
-                GError *installErr = nullptr;
-                fwupd_client_install_finish(c, res, &installErr);
-                if (installErr && !p->err)
-                    p->err = installErr; // transfer
-                else if (installErr)
-                    g_error_free(installErr);
-                quitLoop(src, res, user);
-            }, &ctx);
-        g_main_loop_run(ctx.loop = g_main_loop_new(nullptr, TRUE));
-        g_main_loop_unref(ctx.loop);
-        ctx.loop = nullptr;
-        if (ctx.err) {
-            Q_EMIT installDone(deviceId, false, ctx.message());
+        GError *installErr = nullptr;
+        const gboolean ok = fwupd_client_install(client, idUtf8.constData(),
+            nullptr, FWUPD_INSTALL_FLAG_NONE, nullptr, &installErr);
+        if (!ok) {
+            const QString message = installErr
+                ? QString::fromUtf8(installErr->message)
+                : QStringLiteral("fwupd install failed");
+            if (installErr)
+                g_error_free(installErr);
+            Q_EMIT installDone(deviceId, false, message);
             return;
         }
         Q_EMIT installDone(deviceId, true, QString());
@@ -207,6 +144,9 @@ public:
 Q_SIGNALS:
     void installDone(const QString &deviceId, bool success, const QString &message);
     void updatesDone(const QVariantList &updates, const QString &error);
+
+private:
+    FwupdClient *m_client = nullptr;
 };
 
 FwupdBridge::FwupdBridge(QObject *parent)

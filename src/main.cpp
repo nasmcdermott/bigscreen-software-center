@@ -18,6 +18,8 @@
 #include "knewstuff/knewstuffconfigmodel.h"
 #include <QQmlContext>
 
+#include <QDBusConnection>
+
 #include <QStandardPaths>
 #include <QTimer>
 
@@ -75,6 +77,27 @@ int main(int argc, char *argv[])
     app.setApplicationDisplayName(QStringLiteral("Bigscreen Discover"));
     app.setOrganizationName(QStringLiteral("org.kde.plasma-bigscreen"));
     app.setDesktopFileName(QStringLiteral("org.kde.plasma.bigscreen.softwarecenter"));
+
+    // D-Bus disconnect watchdog: the broker can disconnect the peer under
+    // signal flood, and Qt never re-establishes a dropped connection — log
+    // both buses' health on change so the disconnect moment is attributable.
+    {
+        QTimer *busPoll = new QTimer(&app);
+        busPoll->setInterval(5000);
+        QObject::connect(busPoll, &QTimer::timeout, &app, []() {
+            static bool lastSes = true;
+            static bool lastSys = true;
+            const bool ses = QDBusConnection::sessionBus().isConnected();
+            const bool sys = QDBusConnection::systemBus().isConnected();
+            if (ses != lastSes || sys != lastSys) {
+                qWarning("SCDBUS session=%d system=%d (was %d/%d)",
+                         ses, sys, lastSes, lastSys);
+                lastSes = ses;
+                lastSys = sys;
+            }
+        });
+        busPoll->start();
+    }
 
     qmlRegisterType<CatalogModel>("org.kde.softwarecenter.catalog", 1, 0, "CatalogModel");
     qmlRegisterType<Catalog::CatalogStore>("org.kde.softwarecenter.catalog", 1, 0, "CatalogStore");

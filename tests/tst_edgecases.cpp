@@ -83,6 +83,9 @@ private Q_SLOTS:
     void weakIdentityFallbackMetadata();
     void installedWithoutBackendUpdateIsNotOffered();
     void packageKitUpdateResultIsAuthoritative();
+    void updateCandidatesSynthesizeWeakRows();
+    void staleUpdateCandidateDropsUpdateFlag();
+    void rpmEvrCompareOrdering();
     void snapCandidatesEnrichInstalledAndConfirmClaims();
     void snapStoreSearchModelKeepsBackendIdentity();
     void packageKitCandidatesAreAnchoredAndKeepOpaqueData();
@@ -336,6 +339,99 @@ void EdgeCasesTest::packageKitUpdateResultIsAuthoritative()
     mergePackageKitCandidates(identities, {candidate});
     QVERIFY(identities.first().hasUpdate());
     QCOMPARE(identities.first().artifacts.first().versions.last().updateKind, UpdateKind::Security);
+}
+
+// Live symptom: dnf/PackageKit listed 129 update packages the Updates page
+// never showed. getUpdates candidates carry the repository in their data
+// field (never "installed:"), so weak-identity synthesis skipped them; and
+// when a resolved twin created the identity first, the candidate's update
+// flag was dropped. An update candidate is installed-state confirmation on
+// its own and its flags must merge.
+void EdgeCasesTest::updateCandidatesSynthesizeWeakRows()
+{
+    QVector<AppIdentity> identities;
+
+    InstalledPackage resolved;
+    QVERIFY(PackageKitReader::parsePackageId(
+        QStringLiteral("kernel-core;6.12.5;x86_64;installed:fedora"), &resolved));
+
+    InstalledPackage update;
+    QVERIFY(PackageKitReader::parsePackageId(
+        QStringLiteral("kernel-core;6.12.9;x86_64;updates"), &update));
+    update.updateCandidate = true;
+    update.updateKind = UpdateKind::Stable;
+
+    // a resolved twin plus its update candidate merge into ONE weak identity
+    // carrying the update flag
+    synthesizeWeakIdentities(identities, {resolved, update});
+    QCOMPARE(identities.size(), 1);
+    QVERIFY(identities.first().hasUpdate());
+    QVERIFY(identities.first().hasInstallation());
+    QCOMPARE(identities.first().artifacts.first().versions.size(), 2);
+
+    // an update-only candidate (resolve degraded/failed) still becomes a
+    // listed update row
+    InstalledPackage updateOnly;
+    QVERIFY(PackageKitReader::parsePackageId(
+        QStringLiteral("ffmpeg-libs;8.0;x86_64;updates"), &updateOnly));
+    updateOnly.updateCandidate = true;
+    updateOnly.updateKind = UpdateKind::Security;
+    synthesizeWeakIdentities(identities, {updateOnly});
+    QCOMPARE(identities.size(), 2);
+    const AppIdentity weak = identities.last();
+    QCOMPARE(weak.id, QStringLiteral("pkg:ffmpeg-libs"));
+    QVERIFY(weak.hasUpdate());
+    QVERIFY(weak.hasInstallation());
+    QCOMPARE(weak.artifacts.first().versions.last().updateKind, UpdateKind::Security);
+
+    // resolved entries without installed markers and without an update flag
+    // (resolve returned available state only) never create listings
+    InstalledPackage available;
+    QVERIFY(PackageKitReader::parsePackageId(
+        QStringLiteral("some-tool;2.0;x86_64;fedora"), &available));
+    synthesizeWeakIdentities(identities, {available});
+    QCOMPARE(identities.size(), 2);
+}
+
+void EdgeCasesTest::staleUpdateCandidateDropsUpdateFlag()
+{
+    // live report: after the user's own dnf run applied the packages, the
+    // catalog still listed "3.26.10-1.fc45 → 3.26.10-1.fc45" update rows
+    // (candidate EVR equals installed EVR) and would reinstall needlessly.
+    QVector<AppIdentity> identities;
+    InstalledPackage resolved;
+    QVERIFY(PackageKitReader::parsePackageId(
+        QStringLiteral("hplip;3.26.10-1.fc45;x86_64;installed:fedora"), &resolved));
+    InstalledPackage stale;
+    QVERIFY(PackageKitReader::parsePackageId(
+        QStringLiteral("hplip;3.26.10-1.fc45;x86_64;updates"), &stale));
+    stale.updateCandidate = true;
+    stale.updateKind = UpdateKind::Bugfix;
+
+    QHash<QString, QString> installedEvr;
+    installedEvr.insert(QStringLiteral("hplip/x86_64"),
+                        QStringLiteral("3.26.10-1.fc45"));
+    synthesizeWeakIdentities(identities, {resolved, stale}, installedEvr);
+    QCOMPARE(identities.size(), 1);
+    QVERIFY(!identities.first().hasUpdate());
+    QVERIFY(identities.first().hasInstallation());
+    QCOMPARE(identities.first().installations.first().installedVersion,
+             QStringLiteral("3.26.10-1.fc45"));
+}
+
+void EdgeCasesTest::rpmEvrCompareOrdering()
+{
+    QCOMPARE(rpmEvrCompare(QStringLiteral("1.0"), QStringLiteral("1.0")), 0);
+    QVERIFY(rpmEvrCompare(QStringLiteral("6.12.9"), QStringLiteral("6.12.5")) > 0);
+    QVERIFY(rpmEvrCompare(QStringLiteral("6.12.9"), QStringLiteral("6.12.10")) < 0);
+    QVERIFY(rpmEvrCompare(QStringLiteral("159.0.8154.112"),
+                          QStringLiteral("159.0.8154.107")) > 0);
+    QVERIFY(rpmEvrCompare(QStringLiteral("2:1.0"), QStringLiteral("1:9.0")) > 0);
+    QVERIFY(rpmEvrCompare(QStringLiteral("1.0"), QStringLiteral("2:1.0")) < 0);
+    QCOMPARE(rpmEvrCompare(QStringLiteral("1.05"), QStringLiteral("1.5")), 0);
+    QVERIFY(rpmEvrCompare(QStringLiteral("1.0.1"), QStringLiteral("1.0")) > 0);
+    QVERIFY(rpmEvrCompare(QStringLiteral("1.0a"), QStringLiteral("1.0")) < 0);
+    QVERIFY(rpmEvrCompare(QStringLiteral("1.0~rc1"), QStringLiteral("1.0")) < 0);
 }
 
 void EdgeCasesTest::packageKitCandidatesAreAnchoredAndKeepOpaqueData()

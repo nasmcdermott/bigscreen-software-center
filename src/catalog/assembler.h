@@ -30,6 +30,25 @@ void mergePackageKitCandidates(QVector<AppIdentity> &identities,
 void mergeSnapCandidates(QVector<AppIdentity> &identities,
                          const QVector<InstalledSnapRef> &candidates);
 
+// Backend-designated update candidates and resolved names synthesize ONE
+// weak "pkg:<name>" identity per installed native package the catalog would
+// otherwise not represent (kernels, drivers, CLI tools). An update candidate
+// is installed-state confirmation on its own — GetUpdates only lists updates
+// for installed packages — even though its package-ID data field names the
+// repository. Its update flag merges into an already-synthesized identity
+// instead of being dropped, so every GetUpdates row is representable.
+// A candidate is only flagged as an update when its EVR compares strictly
+// newer than the resolve twin's installed EVR (stale snapshots after an
+// out-of-band upgrade previously showed "X → X" rows and would reinstall).
+void synthesizeWeakIdentities(QVector<AppIdentity> &identities,
+                              const QVector<InstalledPackage> &candidates,
+                              const QHash<QString, QString> &installedEvr = {});
+
+// rpm version comparison (rpmvercmp): epoch-prefixed EVR strings, e.g.
+// "2:21.2.1-1.fc45". Returns <0 / 0 / >0. Units tests pin the classic
+// ordering rules (segments, numeric vs alpha, leading zeros).
+int rpmEvrCompare(const QString &a, const QString &b);
+
 /*
     CatalogAssembler (M1 plan §4.4) — builds the real catalog and applies it
     to a CatalogStore.

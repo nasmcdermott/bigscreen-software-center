@@ -53,6 +53,18 @@ void mergePackageKitCandidates(
         return PackageKitReader::isInstalled(*candidate);
     };
 
+    // Resolve twins carry the REAL installed EVR per name+arch; update
+    // candidates only carry the available version. A candidate at or below
+    // the installed EVR is a stale snapshot (applied out-of-band), not an
+    // update.
+    QHash<QString, QString> installedEvr;
+    installedEvr.reserve(candidates.size());
+    for (const InstalledPackage &r : candidates) {
+        if (PackageKitReader::isInstalled(r)) {
+            installedEvr.insert(r.name + u'/' + r.arch, r.version);
+        }
+    }
+
     const auto ensureInstallation = [](AppIdentity &identity, const QString &artifactId,
                                        const InstalledPackage *candidate) {
         Installation installation;
@@ -64,21 +76,29 @@ void mergePackageKitCandidates(
             identity.installations.append(installation);
     };
 
-    const auto appendCandidate = [](Artifact &artifact, const InstalledPackage &candidate) {
+    const auto appendCandidate = [&installedEvr](Artifact &artifact, const InstalledPackage &candidate) {
+        const QString instVersion = installedEvr.value(candidate.name + u'/' + candidate.arch);
+        const bool genuineUpdate = candidate.updateCandidate
+            && (instVersion.isEmpty() || rpmEvrCompare(candidate.version, instVersion) > 0);
         Version version;
         version.version = candidate.version;
         version.packageData = candidate.packageData;
-        version.updateCandidate = candidate.updateCandidate;
-        version.updateKind = candidate.updateKind;
+        version.updateCandidate = genuineUpdate;
+        version.updateKind = genuineUpdate ? candidate.updateKind : UpdateKind::None;
         auto existing = std::find_if(artifact.versions.begin(), artifact.versions.end(),
                                      [&version](const Version &item) {
             return item.version == version.version && item.packageData == version.packageData;
         });
         if (existing == artifact.versions.end()) {
             artifact.versions.append(version);
-        } else if (version.updateCandidate) {
+        } else if (genuineUpdate) {
             existing->updateCandidate = true;
             existing->updateKind = version.updateKind;
+        } else if (existing->updateCandidate) {
+            // self-heal: a rebuild's fresh resolve shows the update was
+            // applied out-of-band — drop the stale flag
+            existing->updateCandidate = false;
+            existing->updateKind = UpdateKind::None;
         }
     };
 
@@ -326,6 +346,225 @@ CatalogAssembler::Result CatalogAssembler::mergeCandidates(
     return result;
 }
 
+// See assembler.h. Update candidates are installed-state confirmations;
+// their update flags must survive even when a resolved twin created the
+// identity first (live symptom: PackageKit listed 129 update packages, the
+// Updates page showed only the handful AppStream anchors).
+// rpmvercmp: one alphanumeric run comparison (both non-empty).
+static int rpmvercmpRun(const QString &a, const QString &b)
+{
+    const bool aDigit = a[0].isDigit();
+    const bool bDigit = b[0].isDigit();
+    if (aDigit != bDigit) {
+        return aDigit ? 1 : -1; // numeric beats alpha at the same position
+    }
+    if (aDigit) {
+        // strip leading zeros, then the longer run is larger
+        qsizetype ia = 0, ib = 0;
+        while (ia < a.size() && a[ia] == u'0') ++ia;
+        while (ib < b.size() && b[ib] == u'0') ++ib;
+        const qsizetype na = a.size() - ia, nb = b.size() - ib;
+        if (na != nb) {
+            return na > nb ? 1 : -1;
+        }
+        while (ia < a.size()) {
+            if (a[ia] != b[ib]) {
+                return a[ia] > b[ib] ? 1 : -1;
+            }
+            ++ia; ++ib;
+        }
+        return 0;
+    }
+    const int c = QString::compare(a, b); // alpha: lexicographic
+    if (c != 0) {
+        return c > 0 ? 1 : -1;
+    }
+    return 0;
+}
+
+// rpmvercmp over a version-release string (no epoch): mirror of rpm's
+// reference loop — skip separators, handle '~' (sorts before everything,
+// including the end), compare alnum runs, numeric remainder beats alpha.
+static int rpmvercmp(const QString &a, const QString &b)
+{
+    qsizetype ia = 0, ib = 0;
+    while (ia < a.size() || ib < b.size()) {
+        while (ia < a.size() && !a[ia].isLetterOrNumber()) ++ia;
+        while (ib < b.size() && !b[ib].isLetterOrNumber()) ++ib;
+        if (ia >= a.size() && ib >= b.size()) {
+            return 0;
+        }
+        // rpm tilde rule: '~' sorts before everything, even the end
+        if ((ia < a.size() && a[ia] == u'~') || (ib < b.size() && b[ib] == u'~')) {
+            const bool aTilde = ia < a.size() && a[ia] == u'~';
+            const bool bTilde = ib < b.size() && b[ib] == u'~';
+            if (aTilde && bTilde) {
+                ++ia; ++ib;
+                continue;
+            }
+            return aTilde ? -1 : 1;
+        }
+        if (ia >= a.size()) {
+            return b[ib].isDigit() ? -1 : 1;
+        }
+        if (ib >= b.size()) {
+            return a[ia].isDigit() ? 1 : -1;
+        }
+        // runs never mix digits and alpha (rpm compares a digit run and an
+        // alpha run as separate segments)
+        const bool aDigitRun = a[ia].isDigit();
+        const bool bDigitRun = b[ib].isDigit();
+        qsizetype ea = ia, eb = ib;
+        while (ea < a.size() && a[ea].isLetterOrNumber()
+               && a[ea].isDigit() == aDigitRun) ++ea;
+        while (eb < b.size() && b[eb].isLetterOrNumber()
+               && b[eb].isDigit() == bDigitRun) ++eb;
+        const int rc = rpmvercmpRun(a.mid(ia, ea - ia), b.mid(ib, eb - ib));
+        if (rc != 0) {
+            return rc;
+        }
+        ia = ea; ib = eb;
+    }
+    return 0;
+}
+
+// Compare two rpm EVR strings ("2:21.2.1-1.fc45"). Epochs compare
+// numerically first (missing epoch = 0), then version-release via rpmvercmp.
+int rpmEvrCompare(const QString &a, const QString &b)
+{
+    const qsizetype ca = a.indexOf(u':');
+    const qsizetype cb = b.indexOf(u':');
+    const bool hasEpochA = ca > 0;
+    const bool hasEpochB = cb > 0;
+    const long long ea = hasEpochA ? a.left(ca).toLongLong() : 0;
+    const long long eb = hasEpochB ? b.left(cb).toLongLong() : 0;
+    if (ea != eb) {
+        return ea > eb ? 1 : -1;
+    }
+    const QString va = hasEpochA ? a.mid(ca + 1) : a;
+    const QString vb = hasEpochB ? b.mid(cb + 1) : b;
+    return rpmvercmp(va, vb);
+}
+
+void synthesizeWeakIdentities(QVector<AppIdentity> &identities,
+                              const QVector<InstalledPackage> &candidates,
+                              const QHash<QString, QString> &installedEvr)
+{
+    for (const InstalledPackage &candidate : candidates) {
+        const bool installed = PackageKitReader::isInstalled(candidate);
+        const QString key = candidate.name + u'/' + candidate.arch;
+        // the resolve twin carries the REAL installed EVR; the update
+        // candidate only carries the available one
+        const QString instVersion = installedEvr.value(key);
+        const bool genuineUpdate = candidate.updateCandidate
+            && (instVersion.isEmpty() || rpmEvrCompare(candidate.version, instVersion) > 0);
+        if (!installed && !genuineUpdate)
+            continue;
+
+        const QString id = QStringLiteral("pkg:") + candidate.name;
+        AppIdentity *existing = nullptr;
+        for (AppIdentity &ai : identities) {
+            if (ai.id == id) {
+                existing = &ai;
+                break;
+            }
+        }
+
+        if (existing) {
+            if (!genuineUpdate) {
+                // plain installed-state confirmation: the identity already
+                // reflects it (stale snapshot case — candidate EVR equals the
+                // installed EVR, the package was applied out-of-band). Drop
+                // any stale update flag the previous snapshot left behind.
+                for (Artifact &artifact : existing->artifacts) {
+                    if (artifact.kind != ArtifactKind::PackageKit
+                        || artifact.pkgName != candidate.name
+                        || (!artifact.arch.isEmpty() && !candidate.arch.isEmpty()
+                            && candidate.arch != artifact.arch))
+                        continue;
+                    for (Version &v : artifact.versions) {
+                        if (v.version == candidate.version && v.updateCandidate) {
+                            v.updateCandidate = false;
+                            v.updateKind = UpdateKind::None;
+                        }
+                    }
+                }
+                continue;
+            }
+            for (Artifact &artifact : existing->artifacts) {
+                if (artifact.kind != ArtifactKind::PackageKit
+                    || artifact.pkgName != candidate.name
+                    || (!artifact.arch.isEmpty() && !candidate.arch.isEmpty()
+                        && candidate.arch != artifact.arch))
+                    continue;
+                auto version = std::find_if(artifact.versions.begin(),
+                                            artifact.versions.end(),
+                                            [&candidate](const Version &v) {
+                    return v.version == candidate.version;
+                });
+                if (version == artifact.versions.end()) {
+                    Version v;
+                    v.version = candidate.version;
+                    v.packageData = candidate.packageData;
+                    v.updateCandidate = true;
+                    v.updateKind = candidate.updateKind;
+                    artifact.versions.append(v);
+                } else {
+                    version->updateCandidate = true;
+                    version->updateKind = candidate.updateKind;
+                }
+                // an update implies an installed instance
+                bool hasInstallation = false;
+                for (const Installation &i : existing->installations) {
+                    if (i.artifactKey == artifact.id) {
+                        hasInstallation = true;
+                        break;
+                    }
+                }
+                if (!hasInstallation) {
+                    Installation installation;
+                    installation.kind = ArtifactKind::PackageKit;
+                    installation.artifactKey = artifact.id;
+                    installation.scope = Scope::System;
+                    // the resolve twin's EVR is the installed one; the
+                    // candidate's is the AVAILABLE one and must never fill
+                    // the installed slot (user report: "X → X" rows)
+                    installation.installedVersion = instVersion;
+                    existing->installations.append(installation);
+                }
+            }
+            continue;
+        }
+
+        AppIdentity synthesized;
+        synthesized.id = id;
+        synthesized.quality = IdentityQuality::Weak;
+        synthesized.name = candidate.name;
+        synthesized.appstreamCovered = false;
+        Artifact artifact;
+        artifact.kind = ArtifactKind::PackageKit;
+        artifact.pkgName = candidate.name;
+        artifact.arch = candidate.arch;
+        artifact.id = QStringLiteral("package:%1:%2")
+                          .arg(candidate.name, candidate.arch);
+        Version version;
+        version.version = candidate.version;
+        version.packageData = candidate.packageData;
+        version.updateCandidate = genuineUpdate;
+        version.updateKind = genuineUpdate ? candidate.updateKind : UpdateKind::None;
+        artifact.versions.append(version);
+        synthesized.artifacts.append(artifact);
+        Installation installation;
+        installation.kind = ArtifactKind::PackageKit;
+        installation.artifactKey = artifact.id;
+        installation.scope = Scope::System;
+        // resolve twin's EVR — never the candidate's (available) version
+        installation.installedVersion = instVersion;
+        synthesized.installations.append(installation);
+        identities.append(synthesized);
+    }
+}
+
 void CatalogAssembler::setBuildFunction(std::function<Result()> fn)
 {
     m_buildFn = std::move(fn);
@@ -429,54 +668,17 @@ void CatalogAssembler::maybeStartMerge()
     allCandidates += m_pendingResolved;
     const QVector<InstalledPackage> resolved = allCandidates;
     m_pendingResolved.clear();
+    QHash<QString, QString> installedEvr;
+    installedEvr.reserve(resolved.size());
+    for (const InstalledPackage &r : resolved) {
+        if (PackageKitReader::isInstalled(r)) {
+            installedEvr.insert(r.name + u'/' + r.arch, r.version);
+        }
+    }
     m_candidateWatcher.setFuture(QtConcurrent::run(
-        [stage, resolved, warnings]() -> Result {
+        [stage, resolved, installedEvr, warnings]() -> Result {
             Result result = mergeCandidates(stage, resolved, warnings);
-            // Backend-designated update candidates whose AppStream claim is
-            // missing still belong in the catalog when the backend confirms
-            // they are installed: synthesize ONE weak "pkg:<name>" identity
-            // per such package (same rule as the resolver's unclaimed
-            // package path). Unconfirmed/uninstalled candidate names stay
-            // out — a resolve result alone never creates a listing.
-            for (const InstalledPackage &candidate : resolved) {
-                if (!PackageKitReader::isInstalled(candidate))
-                    continue;
-                const QString id = QStringLiteral("pkg:") + candidate.name;
-                bool exists = false;
-                for (const AppIdentity &ai : result.identities) {
-                    if (ai.id == id) {
-                        exists = true;
-                        break;
-                    }
-                }
-                if (exists)
-                    continue;
-                AppIdentity synthesized;
-                synthesized.id = id;
-                synthesized.quality = IdentityQuality::Weak;
-                synthesized.name = candidate.name;
-                synthesized.appstreamCovered = false;
-                Artifact artifact;
-                artifact.kind = ArtifactKind::PackageKit;
-                artifact.pkgName = candidate.name;
-                artifact.arch = candidate.arch;
-                artifact.id = QStringLiteral("package:%1:%2")
-                                  .arg(candidate.name, candidate.arch);
-                Version version;
-                version.version = candidate.version;
-                version.packageData = candidate.packageData;
-                version.updateCandidate = candidate.updateCandidate;
-                version.updateKind = candidate.updateKind;
-                artifact.versions.append(version);
-                synthesized.artifacts.append(artifact);
-                Installation installation;
-                installation.kind = ArtifactKind::PackageKit;
-                installation.artifactKey = artifact.id;
-                installation.scope = Scope::System;
-                installation.installedVersion = candidate.version;
-                synthesized.installations.append(installation);
-                result.identities.append(synthesized);
-            }
+            synthesizeWeakIdentities(result.identities, resolved, installedEvr);
 
             // Remove unbacked install sources synthesized from AppStream.
             for (AppIdentity &ai : result.identities) {

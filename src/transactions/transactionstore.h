@@ -41,6 +41,10 @@ class TransactionStore : public QObject
     Q_PROPERTY(QVariantMap selectedKeys READ selectedKeys NOTIFY selectionChanged)
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
     Q_PROPERTY(bool selectionInitialized READ selectionInitialized NOTIFY selectionChanged)
+    // native (dnf/PackageKit) update rows — the Updates page collapses them
+    // behind one "System packages" group row with an aggregate checkbox
+    Q_PROPERTY(int nativeCount READ nativeCount NOTIFY availableUpdatesChanged)
+    Q_PROPERTY(int nativeSelectedCount READ nativeSelectedCount NOTIFY selectionChanged)
 
 public:
     explicit TransactionStore(QObject *parent = nullptr);
@@ -58,6 +62,8 @@ public:
     QVariantMap selectedKeys() const;
     int selectedCount() const;
     bool selectionInitialized() const;
+    int nativeCount() const;
+    int nativeSelectedCount() const;
     bool busy() const;
     int progress() const;
     QString statusText() const;
@@ -85,6 +91,8 @@ public:
     Q_INVOKABLE void applyFirmware(const QString &deviceId);
     // toggle one row's checkbox (Updates page, Right on a row)
     Q_INVOKABLE void toggleSelected(const QString &key);
+    // check/uncheck every native (dnf) row at once — the group row's checkbox
+    Q_INVOKABLE void setNativeSelection(bool selected);
     Q_INVOKABLE QString packageIdForName(const QString &packageName) const;
 
     // PackageKit package-id ("name;version;arch;data") -> package name.
@@ -112,6 +120,7 @@ private:
     void storeRowState(const QString &packageName, const QString &state, int progress);
     void setRowState(const QString &packageName, const QString &state, int progress);
     void finishCheck();
+    void failCheck(const QString &message);
     void startFlatpakChain();
     void startSnapChain();
     void finishUpdateChain();
@@ -152,6 +161,11 @@ private:
     bool m_checking = false;
     // Qt::UniqueConnection asserts with lambda slots — tracked manually
     QMetaObject::Connection m_checkConn;
+    // Phase-two guard of checkUpdates(): a failed get-updates never emits
+    // updatesResolved, so the finished(!ok) signal must fail the check
+    // instead of wedging m_checking (live: system repo lock held by a
+    // concurrent dnf run froze every later Check press).
+    QMetaObject::Connection m_updatesConn;
     QMetaObject::Connection m_updateConn;
     // updateAll() with no resolved ids yet: check first, then apply
     bool m_autoApplyAfterCheck = false;

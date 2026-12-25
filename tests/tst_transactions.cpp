@@ -59,6 +59,8 @@ private Q_SLOTS:
     void snapCheckSelectsAndAppliesRefreshes();
     void snapSingleRemoveApplies();
     void firmwareAppliesPerDevice();
+    void failedGetUpdatesDoesNotWedgeLaterChecks();
+    void nativeGroupSelectionChecksAll();
 };
 
 void TransactionStoreTest::availableVersionsMapping()
@@ -396,6 +398,73 @@ void TransactionStoreTest::removeResolutionFailureIsSurfaced()
     QVERIFY(!completed.first().first().toBool());
     QCOMPARE(store.lastError(), QStringLiteral("no installed package matched the removal request"));
     QVERIFY(store.statusText().isEmpty());
+}
+
+// A get-updates failure (live: system repo lock held by a concurrent dnf
+// run) must fail the check cleanly instead of leaving m_checking set —
+// after the lock cleared, the next Check press has to work again.
+void TransactionStoreTest::failedGetUpdatesDoesNotWedgeLaterChecks()
+{
+    bool getUpdatesFails = true;
+    PkClient *clientPtr = nullptr;
+    auto ops = noOpTestOperations();
+    ops.refreshCache = [&clientPtr] { Q_EMIT clientPtr->finished(true, 0); };
+    ops.getUpdates = [&clientPtr, &getUpdatesFails] {
+        if (getUpdatesFails) {
+            Q_EMIT clientPtr->errorOccurred(0,
+                QStringLiteral("failed to acquire system repo lock for reading"));
+            Q_EMIT clientPtr->finished(false, 0);
+        } else {
+            Q_EMIT clientPtr->updatesResolved({});
+        }
+    };
+    PkClient client(std::move(ops));
+    clientPtr = &client;
+    TransactionStore store;
+    store.attach(&client);
+
+    QSignalSpy completed(&store, &TransactionStore::checkFinished);
+
+    // check #1: get-updates fails (foreign dnf held the repo lock)
+    store.checkUpdates();
+    QCOMPARE(completed.count(), 1);
+    QVERIFY(!completed.first().first().toBool());
+    QCOMPARE(store.lastError(),
+        QStringLiteral("Another package manager (dnf) is using the system. "
+                       "Wait for it to finish, then check again."));
+
+    // check #2: the lock cleared — the next press must run the full chain
+    getUpdatesFails = false;
+    store.checkUpdates();
+    QCOMPARE(completed.count(), 2);
+    QVERIFY(completed.last().first().toBool());
+}
+
+// The Updates page collapses native rows behind one "System packages"
+// group row: its checkbox must check/uncheck every native row at once.
+void TransactionStoreTest::nativeGroupSelectionChecksAll()
+{
+    PkClient client(noOpTestOperations());
+    TransactionStore store;
+    store.attach(&client);
+
+    Q_EMIT client.updatesResolved([] {
+        QVariantList ids;
+        for (const QString &id : idsFixture()) {
+            ids.append(id);
+        }
+        return ids;
+    }());
+    QCOMPARE(store.nativeCount(), 3);
+    QCOMPARE(store.nativeSelectedCount(), 3); // Discover parity: all checked
+
+    store.setNativeSelection(false);
+    QCOMPARE(store.nativeSelectedCount(), 0);
+    // flatpak/snap keys are untouched by the native group toggle
+    store.toggleSelected(QStringLiteral("kernel"));
+    QCOMPARE(store.nativeSelectedCount(), 1);
+    store.setNativeSelection(true);
+    QCOMPARE(store.nativeSelectedCount(), 3);
 }
 
 QTEST_MAIN(TransactionStoreTest)

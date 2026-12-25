@@ -61,13 +61,13 @@ public:
         QVariantList out;
         QSnapdClient client;
         auto *connectRequest = client.connect();
-        connectSync(connectRequest);
+        connectRequest->runSync();
         if (connectRequest->error() != QSnapdRequest::NoError) {
             Q_EMIT updatesDone(out, connectRequest->errorString());
             return;
         }
         auto *snapsRequest = client.getSnaps();
-        connectSync(snapsRequest);
+        snapsRequest->runSync();
         if (snapsRequest->error() != QSnapdRequest::NoError) {
             Q_EMIT updatesDone(out, snapsRequest->errorString());
             return;
@@ -78,7 +78,7 @@ public:
         for (int i = 0; i < snapsRequest->snapCount(); ++i) {
             QSnapdSnap *snap = snapsRequest->snap(i);
             auto *findRequest = client.find(QSnapdClient::MatchName, snap->name());
-            connectSync(findRequest);
+            findRequest->runSync();
             if (findRequest->error() != QSnapdRequest::NoError
                 || findRequest->snapCount() == 0) {
                 continue; // store unreachable for this snap: skip its marker
@@ -107,10 +107,11 @@ private:
     {
         if (!request)
             return;
-        QEventLoop loop;
-        connect(request, &QSnapdRequest::complete, &loop, &QEventLoop::quit);
-        request->runAsync();
-        loop.exec();
+        // runSync() drives snapd-qt's own GLib main context and carries a
+        // built-in timeout; the old QEventLoop-over-runAsync hack never
+        // completed on a plain QThread (no GLib context there), which wedged
+        // the whole Updates check chain after the flatpak leg.
+        request->runSync();
     }
 };
 

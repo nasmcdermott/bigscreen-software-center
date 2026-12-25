@@ -9,6 +9,7 @@
 #include <QDBusPendingCallWatcher>
 #include <QObject>
 #include <QStringList>
+#include <QTimer>
 #include <QVariantList>
 
 #include <functional>
@@ -68,6 +69,10 @@ public:
     Q_INVOKABLE void refreshOfflineState();
     Q_INVOKABLE void requestReboot();
 
+    // Watchdog budget for a single daemon transaction. Production leaves the
+    // default; tests shorten it to exercise the stall path synchronously.
+    void setTransactionTimeoutMs(int ms);
+
 Q_SIGNALS:
     void needsRebootChanged(bool needed);
     void offlineStateChanged();
@@ -82,6 +87,7 @@ Q_SIGNALS:
 
 private:
     bool startTransaction(PackageKit::Transaction *t);
+    void clearStalledTransaction();
 
     // resolve phase of resolveThenRemove(): the generic finished() signal is
     // suppressed for that transaction so consumers' one-transaction flows
@@ -96,4 +102,10 @@ private:
     bool m_updatePrepared = false;
     TestOperations m_testOperations;
     bool m_usingTestOperations = false;
+    // A daemon transaction that never reports back (queued forever behind a
+    // foreign package manager, daemon restart, dropped DBus reply) used to
+    // wedge the single-transaction slot permanently: every later operation
+    // was silently discarded. The watchdog cancels and clears the slot.
+    QTimer m_watchdog;
+    int m_transactionTimeoutMs = 120000;
 };

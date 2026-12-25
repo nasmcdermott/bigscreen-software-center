@@ -9,6 +9,22 @@
 
 namespace
 {
+// libdnf reports a plain lock conflict when the user (or another session)
+// runs dnf while PackageKit queries the system; show that instead of the
+// raw daemon text (live report: "Could not check for updates: failed to
+// acquire system repo lock for reading" while dnf upgrade was running).
+QString friendlyError(const QString &details)
+{
+    const QString folded = details.toCaseFolded();
+    if (folded.contains(QLatin1String("lock"))
+        && (folded.contains(QLatin1String("repo"))
+            || folded.contains(QLatin1String("acquire"))
+            || folded.contains(QLatin1String("dnf"))))
+        return QStringLiteral("Another package manager (dnf) is using the system. "
+                              "Wait for it to finish, then check again.");
+    return details;
+}
+
 // PackageKit Status enum -> short UI text (subset; unknown statuses map to "")
 QString statusToText(int status)
 {
@@ -84,8 +100,10 @@ void TransactionStore::attach(PkClient *client)
         Q_EMIT needsRebootChanged(needed);
     });
     connect(client, &PkClient::errorOccurred, this, [this](int, const QString &details) {
-        if (details != m_lastError) {
-            m_lastError = details;
+        qWarning("SCERR pk error: %s", details.toUtf8().constData());
+        const QString message = friendlyError(details);
+        if (message != m_lastError) {
+            m_lastError = message;
             Q_EMIT lastErrorChanged();
         }
         // Batch the failure marking: collect, mutate, emit once (see the
@@ -126,6 +144,11 @@ void TransactionStore::attach(PkClient *client)
         // thread; checkFinished fires from finishCheck() when it lands.
         qWarning("SCFLAT pk updatesResolved ids=%d flatpak=%d",
             m_idsByName.size(), m_flatpak ? 1 : 0);
+        // the get-updates transaction is over — its failure guard is done
+        if (m_updatesConn) {
+            disconnect(m_updatesConn);
+            m_updatesConn = {};
+        }
         if (m_flatpak) {
             m_flatpak->listUpdates();
         } else {
@@ -169,6 +192,7 @@ void TransactionStore::attachSnap(SnapBridge *bridge)
         }
     });
     connect(bridge, &SnapBridge::errorOccurred, this, [this](const QString &message) {
+        qWarning("SCERR snap error: %s", message.toUtf8().constData());
         if (m_lastError != message) {
             m_lastError = message;
             Q_EMIT lastErrorChanged();
@@ -190,6 +214,7 @@ void TransactionStore::attachFwupd(FwupdBridge *bridge)
         }
     });
     connect(bridge, &FwupdBridge::errorOccurred, this, [this](const QString &message) {
+        qWarning("SCERR fwupd error: %s", message.toUtf8().constData());
         if (m_lastError != message) {
             m_lastError = message;
             Q_EMIT lastErrorChanged();
@@ -199,6 +224,10 @@ void TransactionStore::attachFwupd(FwupdBridge *bridge)
 
 void TransactionStore::finishCheck()
 {
+    if (m_updatesConn) {
+        disconnect(m_updatesConn);
+        m_updatesConn = {};
+    }
     m_checking = false;
     // Discover parity: every row starts checked after each check
     m_selectedKeys.clear();
@@ -261,6 +290,40 @@ QVariantMap TransactionStore::selectedKeys() const
 int TransactionStore::selectedCount() const
 {
     return m_selectedKeys.size();
+}
+
+int TransactionStore::nativeCount() const
+{
+    return m_idsByName.size();
+}
+
+int TransactionStore::nativeSelectedCount() const
+{
+    int n = 0;
+    for (auto it = m_idsByName.constBegin(); it != m_idsByName.constEnd(); ++it) {
+        if (m_selectedKeys.value(it.key()) == true) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+void TransactionStore::setNativeSelection(bool selected)
+{
+    bool changed = false;
+    for (auto it = m_idsByName.constBegin(); it != m_idsByName.constEnd(); ++it) {
+        if (selected) {
+            if (m_selectedKeys.value(it.key()) != true) {
+                m_selectedKeys.insert(it.key(), true);
+                changed = true;
+            }
+        } else if (m_selectedKeys.remove(it.key()) > 0) {
+            changed = true;
+        }
+    }
+    if (changed) {
+        Q_EMIT selectionChanged();
+    }
 }
 
 bool TransactionStore::selectionInitialized() const
@@ -341,6 +404,10 @@ void TransactionStore::setRowState(const QString &packageName, const QString &st
 void TransactionStore::checkUpdates()
 {
     if (!m_client || m_client->busy() || m_checking || m_flatpakBusy || m_snapBusy) {
+        qWarning("SCCHECK checkUpdates blocked: client=%d clientBusy=%d checking=%d "
+                 "flatpakBusy=%d snapBusy=%d",
+                 m_client ? 1 : 0, (m_client && m_client->busy()) ? 1 : 0,
+                 m_checking ? 1 : 0, m_flatpakBusy ? 1 : 0, m_snapBusy ? 1 : 0);
         return;
     }
     m_checking = true;
@@ -367,17 +434,52 @@ void TransactionStore::checkUpdates()
         // here dropped the flatpak resolution (checking=0 on arrival) and
         // checkFinished never fired.
         if (!ok) {
-            m_checking = false;
-            m_statusText = QStringLiteral("Refresh failed");
-            Q_EMIT statusTextChanged();
-            Q_EMIT checkFinished(false);
+            failCheck(m_lastError.isEmpty()
+                          ? QStringLiteral("Refreshing the package cache failed")
+                          : m_lastError);
             return;
         }
         m_statusText = QStringLiteral("Checking for updates");
         Q_EMIT statusTextChanged();
+        // A failed get-updates never emits updatesResolved (PkClient only
+        // resolves on ExitSuccess) — listen for its finished(!ok) so the
+        // check fails cleanly instead of wedging m_checking forever.
+        if (m_updatesConn) {
+            disconnect(m_updatesConn);
+        }
+        m_updatesConn = connect(m_client, &PkClient::finished, this, [this](bool updatesOk, uint) {
+            if (updatesOk) {
+                return; // updatesResolved drives the success path
+            }
+            disconnect(m_updatesConn);
+            m_updatesConn = {};
+            failCheck(m_lastError.isEmpty()
+                          ? QStringLiteral("Checking for updates failed")
+                          : m_lastError);
+        });
         m_client->getUpdates();
     });
     m_client->refreshCache();
+}
+
+void TransactionStore::failCheck(const QString &message)
+{
+    if (m_checkConn) {
+        disconnect(m_checkConn);
+        m_checkConn = {};
+    }
+    if (m_updatesConn) {
+        disconnect(m_updatesConn);
+        m_updatesConn = {};
+    }
+    m_checking = false;
+    m_statusText = QStringLiteral("Check failed");
+    Q_EMIT statusTextChanged();
+    if (!message.isEmpty() && message != m_lastError) {
+        m_lastError = message;
+        Q_EMIT lastErrorChanged();
+    }
+    Q_EMIT checkFinished(false);
 }
 
 void TransactionStore::updateAll()
