@@ -73,25 +73,36 @@ See [Limitations](#alpha-limitations).
 
 ## Install & updates
 
-No manual downloads needed: enable my Copr repository once (a safe,
+No manual downloads needed: enable your package repository once (a safe,
 one-time step that only registers a download source for this app and its
-updates), and afterwards your normal `dnf upgrade` brings new versions
+updates), and afterwards normal system updates bring new versions
 automatically.
 
 ```bash
 # Fedora / RHEL (RPM)
 sudo dnf copr enable nasmcdermott/bigscreen-software-center
 sudo dnf install bigscreen-software-center
+
+# Debian / Ubuntu (APT, amd64)
+sudo curl -fsSL https://nasmcdermott.github.io/packages/apt/KEY.gpg \
+  -o /usr/share/keyrings/nasmcdermott.gpg
+echo "deb [signed-by=/usr/share/keyrings/nasmcdermott.gpg] https://nasmcdermott.github.io/packages/apt stable main" \
+  | sudo tee /etc/apt/sources.list.d/nasmcdermott.list >/dev/null
+sudo apt update
+sudo apt install bigscreen-software-center
 ```
 
 RPMs are built automatically from this repository's tagged releases by
 [Fedora Copr](https://copr.fedorainfracloud.org/coprs/nasmcdermott/).
+Debian/Ubuntu packages are built from `master` in a Debian 13 container
+and published to the
+[nasmcdermott packages APT repository](https://nasmcdermott.github.io/packages/).
 
 ## Build
 
-Requires: Qt 6 (Core/Gui/Quick/QuickTest/Concurrent/DBus/Network), ECM 6.14+,
+Requires: Qt 6 (Core/Gui/Quick/QuickTest/Concurrent/DBus/Network), ECM 6.13+,
 Kirigami 6, the `org.kde.bigscreen` QML module from plasma-bigscreen,
-KF6 KNewStuff 6.9+, AppStreamQt 1.1, packagekitqt6 1.1, snapd-qt, fwupd 2.x,
+KF6 KNewStuff 6.9+, AppStreamQt 1.0, packagekitqt6 1.1, snapd-qt, fwupd 2.x,
 and the development headers of flatpak.
 
 Build and host tests have been verified on Fedora 45 (Qt 6.12, KF 6.33,
