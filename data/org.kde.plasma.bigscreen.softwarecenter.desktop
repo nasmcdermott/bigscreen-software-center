@@ -10,3 +10,4 @@ Keywords=software;store;install;update;apps;
 # Bigscreen launcher conventions: application is launched inside the
 # bigscreen session; controller/remote navigation is built in.
 X-Plasma-MinimalVersion=6.8
+X-Bigscreen-Artwork=@BIGSCREEN_ARTWORK_URI@

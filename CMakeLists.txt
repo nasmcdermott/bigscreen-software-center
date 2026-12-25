@@ -245,8 +245,20 @@ endforeach()
 
 install(TARGETS softwarecenter
     RUNTIME DESTINATION ${KDE_INSTALL_BINDIR})
-install(FILES data/org.kde.plasma.bigscreen.softwarecenter.desktop
+set(BIGSCREEN_ARTWORK_URI "file://${CMAKE_INSTALL_PREFIX}/${KDE_INSTALL_DATADIR}/plasma-bigscreen-software-center/artwork/artwork.json")
+configure_file(
+    data/org.kde.plasma.bigscreen.softwarecenter.desktop
+    ${CMAKE_CURRENT_BINARY_DIR}/org.kde.plasma.bigscreen.softwarecenter.desktop
+    @ONLY)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/org.kde.plasma.bigscreen.softwarecenter.desktop
     DESTINATION ${KDE_INSTALL_APPDIR})
+install(FILES
+    data/artwork/artwork.json
+    data/artwork/bigscreen-discover-hero.png
+    data/artwork/bigscreen-discover-logo.png
+    data/artwork/bigscreen-discover-grid-landscape.png
+    data/artwork/bigscreen-discover-grid-portrait.png
+    DESTINATION ${KDE_INSTALL_DATADIR}/plasma-bigscreen-software-center/artwork)
 install(FILES data/icons/scalable/apps/bigscreen-discover.svg
     DESTINATION ${KDE_INSTALL_ICONDIR}/hicolor/scalable/apps)
 foreach(icon_size 16 22 32 48 64 128 256 2048)

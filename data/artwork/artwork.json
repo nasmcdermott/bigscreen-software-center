@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "background": "bigscreen-discover-hero.png",
+  "logo": "bigscreen-discover-logo.png",
+  "tile": {
+    "landscape": "bigscreen-discover-grid-landscape.png",
+    "portrait": "bigscreen-discover-grid-portrait.png"
+  }
+}
