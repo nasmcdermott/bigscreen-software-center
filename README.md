@@ -96,7 +96,9 @@ RPMs are built automatically from this repository's tagged releases by
 [Fedora Copr](https://copr.fedorainfracloud.org/coprs/nasmcdermott/).
 Debian/Ubuntu packages are built from `master` in a Debian 13 container
 and published to the
-[nasmcdermott packages APT repository](https://nasmcdermott.github.io/packages/).
+[nasmcdermott packages repository](https://github.com/nasmcdermott/packages)
+(the APT repository itself lives at
+`https://nasmcdermott.github.io/packages/apt/`).
 
 ## Build
 
