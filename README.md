@@ -1,7 +1,8 @@
 <a href="https://github.com/nasmcdermott/bigscreen-software-center/releases">
-  <img src="data/artwork/bigscreen-discover-logo.png" alt="Bigscreen Discover" width="75%">
+  <img src="data/artwork/bigscreen-discover-logo.png" alt="Bigscreen Discover" width="66%">
 </a>
-<small>Not affiliated with the KDE team.</small>
+<small>
+Not affiliated with the KDE team.</small>
 
 A TV / remote-first software center for Linux running KDE Plasma Bigscreen.
 Backends match KDE desktop Discover's coverage: native packages and sources
